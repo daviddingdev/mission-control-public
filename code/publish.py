@@ -281,12 +281,23 @@ def pseudonymize(text):
 
 # ---------------------------------------------------------------- build
 
+def _held_retired(name, spec, home=None):
+    """A held repo (`publish: false`) whose source folder ~/<name> is gone (retired to
+    ~/archive). The nightly build skips it: rebuilding it printed 16 `missing allowlisted
+    file` lines a night and rewrote a clone nothing will publish (2026-11-29, poker)."""
+    return not spec.get("publish") and not os.path.isdir(os.path.join(home or HOME, name))
+
+
 def build(repo=None):
     """Render each project's authored content. Templates live in config/public_repos.json;
-    allowlisted code files are copied verbatim (and then scanned like everything else)."""
+    allowlisted code files are copied verbatim (and then scanned like everything else).
+    With no repo, a held repo whose source is retired is skipped; by name it still builds."""
     made = []
     for name, spec in cfg()["projects"].items():
         if repo and spec["repo"] != repo and name != repo:
+            continue
+        if not repo and _held_retired(name, spec):
+            print(f"  held, source retired: {spec['repo']}")
             continue
         d = os.path.join(root(), spec["repo"])
         os.makedirs(d, exist_ok=True)
@@ -616,6 +627,25 @@ def selftest():
         subprocess.run(["git", "-C", o2, "push", "-q", "origin", "main"], check=True, capture_output=True)
         subprocess.run(["git", "-C", c, "fetch", "-q", "origin"], check=True)
         check("stuck: diverged is named", "diverged: origin is 1 ahead" in (_stuck(c) or ""), True)
+
+    # a held repo with a retired source is skipped by the nightly build, built by name (2026-11-29)
+    with tempfile.TemporaryDirectory() as t:
+        os.makedirs(os.path.join(t, "home", "live"))
+        fake = {"projects": {"gone": {"repo": "gone-public", "publish": False},
+                             "live": {"repo": "live-public", "publish": False},
+                             "pub": {"repo": "pub-public", "publish": True}}}
+        h = os.path.join(t, "home")
+        check("held-retired: held + source gone", _held_retired("gone", fake["projects"]["gone"], h), True)
+        check("held-retired: held but source present is still built", _held_retired("live", fake["projects"]["live"], h), False)
+        check("held-retired: a published repo is never skipped", _held_retired("pub", fake["projects"]["pub"], h), False)
+        g, saved = globals(), (cfg, root, HOME)
+        try:
+            g["cfg"], g["root"], g["HOME"] = (lambda: fake), (lambda: os.path.join(t, "pub")), h
+            check("held-retired: build() skips it, writes no folder for it",
+                  ("gone-public" in build(), os.path.isdir(os.path.join(t, "pub", "gone-public"))), (False, False))
+            check("held-retired: build(<repo>) by name still builds it", build("gone-public"), ["gone-public"])
+        finally:
+            g["cfg"], g["root"], g["HOME"] = saved
 
     for src, want in fx.MASK_CASES:
         check(f"mask: {src[:34]}", pseudonymize(src)[0], want)
