@@ -467,6 +467,61 @@ def _resync(dry=False):
     return done
 
 
+# AUTO RESYNC (2026-11-29, David: "none of these really need me ... these are all you are able to do urself"). The
+# one-shot resync above waited on a David answer, and the same drift came back (10-13, then 11-21..29: the landing
+# page pushed from the Mac while the box made its own build commits). A reset is safe, and needs nobody, when BOTH
+# hold: every local commit origin lacks is this build's own (its commit_msg, so the next build makes it again), and
+# every file origin changed since the fork is already in the authored copy byte for byte, or is not in it at all
+# (the build never touches it). Then the clone is reset to origin/main and the build pushes fast-forward, never
+# forced. Anything else stays STUCK and names the file to carry into maintenance/public/<repo>/: a lead's fix.
+def _auto_resync_why(d, spec, src):
+    """-> (ok, line). ok when resetting clone d to origin/main loses nothing (see AUTO RESYNC above)."""
+    if not _git(d, "rev-parse", "-q", "--verify", "refs/remotes/origin/main", check=False):
+        return False, "no origin/main"
+    ahead = _git(d, "rev-list", "origin/main..HEAD", check=False).split()
+    behind = int(_git(d, "rev-list", "--count", "HEAD..origin/main", check=False) or 0)
+    if not ahead or not behind:
+        return False, "not diverged"
+    msg = spec.get("commit_msg", "Update public overview")
+    own = [c for c in ahead if _git(d, "log", "-1", "--format=%s", c, check=False) == msg]
+    if len(own) != len(ahead):
+        return False, f"{len(ahead) - len(own)} local commit(s) are not this build's own ('{msg}')"
+    base = _git(d, "merge-base", "HEAD", "origin/main", check=False)
+    for p in _git(d, "diff", "--name-only", base, "origin/main", check=False).splitlines():
+        a = os.path.join(src, p)
+        if p.startswith("code/") or not os.path.isfile(a):
+            continue                                    # code/ is rebuilt from the allowlist; the rest is untouched
+        live = subprocess.run(["git", "-C", d, "show", f"origin/main:{p}"], capture_output=True, timeout=60).stdout
+        if open(a, "rb").read() != live:
+            return False, f"origin has a newer {p} than the authored copy: carry it into maintenance/public/{os.path.basename(d)}/"
+    return True, f"{len(ahead)} build commit(s) ahead, origin {behind} ahead, every file origin changed is in the authored copy"
+
+
+def _auto_resync(dry=False):
+    """Reset each published clone that _auto_resync_why() proves safe. -> [repo, ...] reset (or that would be)."""
+    done = []
+    for name, spec in cfg()["projects"].items():
+        d = os.path.join(root(), spec["repo"])
+        if not spec.get("publish") or not os.path.isdir(os.path.join(d, ".git")) or _git(d, "status", "--porcelain", check=False):
+            continue
+        if "origin" not in _git(d, "remote", check=False):
+            continue
+        _git(d, "fetch", "-q", "origin", "main", check=False)
+        ok, why = _auto_resync_why(d, spec, os.path.join(MC, "public", spec["repo"]))
+        if not ok:
+            if why not in ("no origin/main", "not diverged"):
+                print(f"  auto-resync {spec['repo']}: not safe, left as it is ({why})")
+            continue
+        if dry:
+            print(f"  dry: would auto-resync {spec['repo']} to origin/main ({why})")
+        else:
+            was = _git(d, "rev-parse", "--short", "HEAD")
+            _git(d, "reset", "-q", "--hard", "origin/main")
+            print(f"  auto-resync {spec['repo']}: reset {was} -> {_git(d, 'rev-parse', '--short', 'HEAD')} = origin/main ({why})")
+        done.append(spec["repo"])
+    return done
+
+
 def _stuck(d):
     """A clean clone whose commits never reached origin (memo maintenance_lead-work-refresh-stuck-push, 2026-11-26).
 
@@ -483,7 +538,8 @@ def _stuck(d):
         return None
     behind = int(_git(d, "rev-list", "--count", "HEAD..origin/main", check=False) or 0)
     return (f"{ahead} commit(s) ahead of origin/main, never pushed"
-            + (f"; diverged: origin is {behind} ahead (a resync is David's, state/publish_resync.json)" if behind else ""))
+            + (f"; diverged: origin is {behind} ahead and the auto-resync could not prove a reset safe "
+               "(the log line above says why; carrying the file in is maintenance_lead's fix)" if behind else ""))
 
 
 def refresh(dry=False):
@@ -497,6 +553,7 @@ def refresh(dry=False):
     file that was safe when somebody last looked at it.
     """
     _resync(dry=dry)
+    _auto_resync(dry=dry)
     build()
     quarantined, changed, failed = [], [], []
     for name, spec in cfg()["projects"].items():
@@ -627,6 +684,29 @@ def selftest():
         subprocess.run(["git", "-C", o2, "push", "-q", "origin", "main"], check=True, capture_output=True)
         subprocess.run(["git", "-C", c, "fetch", "-q", "origin"], check=True)
         check("stuck: diverged is named", "diverged: origin is 1 ahead" in (_stuck(c) or ""), True)
+
+    # the auto-resync resets only when nothing is lost (2026-11-29): build commits only, origin's files authored
+    with tempfile.TemporaryDirectory() as t:
+        o, c, o2, src = (os.path.join(t, x) for x in ("o.git", "c", "o2", "src"))
+        g = ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+        run = lambda *a: subprocess.run(list(a), check=True, capture_output=True)
+        run("git", "init", "-q", "--bare", "-b", "main", o); run("git", "clone", "-q", o, c)
+        open(os.path.join(c, "index.html"), "w").write("old"); run("git", "-C", c, "add", "-A")
+        run("git", "-C", c, *g, "commit", "-qm", "M"); run("git", "-C", c, "push", "-q", "origin", "main")
+        run("git", "clone", "-q", o, o2)
+        open(os.path.join(o2, "index.html"), "w").write("new page"); run("git", "-C", o2, "add", "-A")
+        run("git", "-C", o2, *g, "commit", "-qm", "landing"); run("git", "-C", o2, "push", "-q", "origin", "main")
+        os.makedirs(os.path.join(c, "code")); open(os.path.join(c, "code", "a.js"), "w").write("1")
+        run("git", "-C", c, "add", "-A"); run("git", "-C", c, *g, "commit", "-qm", "M"); run("git", "-C", c, "fetch", "-q")
+        os.makedirs(src); open(os.path.join(src, "index.html"), "w").write("new page")
+        check("auto-resync: build commits only + origin's page authored -> safe", _auto_resync_why(c, {"commit_msg": "M"}, src)[0], True)
+        open(os.path.join(src, "index.html"), "w").write("older page")
+        check("auto-resync: origin's page newer than the authored copy -> not safe, names it",
+              _auto_resync_why(c, {"commit_msg": "M"}, src), (False, "origin has a newer index.html than the authored copy: carry it into maintenance/public/c/"))
+        os.unlink(os.path.join(src, "index.html"))
+        check("auto-resync: origin's page not authored at all -> safe (the build never touches it)", _auto_resync_why(c, {"commit_msg": "M"}, src)[0], True)
+        run("git", "-C", c, *g, "commit", "-q", "--allow-empty", "-m", "a hand commit")
+        check("auto-resync: a commit that is not the build's own -> not safe", _auto_resync_why(c, {"commit_msg": "M"}, src)[0], False)
 
     # a held repo with a retired source is skipped by the nightly build, built by name (2026-11-29)
     with tempfile.TemporaryDirectory() as t:

@@ -1112,6 +1112,10 @@ ARMED_CHECKS = (
      "requires": ("bin/catalog.py",),
      "titles": ("the data catalog did not compile — every catalog rule is off",
                 "catalog selftest fails — a data-catalog rule no longer fires")},
+    {"id": "skill-upkeep", "control": "skill audit (who owns each skill, is it tracked, is it current)", "layer": "detective",
+     "standard": "§8", "check": "`skill_upkeep.py selftest` · rule skill-drift over `skill_upkeep.py audit --json`",
+     "requires": ("bin/skill_upkeep.py",),
+     "titles": ("skill_upkeep selftest fails — the skill audit no longer does what was agreed",)},
     {"id": "dashboard", "control": "dashboard tab tests + check.py", "layer": "detective",
      "standard": "—", "check": "`node test_*_tab.js` (every one on disk, as check.py finds them) · "
                                "`dashboard/check.py`",
@@ -4608,6 +4612,35 @@ def audit(c=None):
         _finding(f, "backup-stray", "low", "the backup-stray rule could not run",
                  f"{type(e).__name__}: {str(e)[:160]}. It lists ~/backups against config/backups.json.",
                  project="maintenance", key="backup-stray-unread")
+
+    # 48. skill-drift (2026-11-29, David: "make sure our skills are up to date and our work habits are being
+    #     properly captured in skills ... something lead can do frequently and keep fixing"; PROJECT_STANDARDS §8).
+    #     bin/skill_upkeep.py audit, one finding per owning lead (its project), so a lead sees one line, not ten.
+    #     med = a skill nobody can trust (untracked, no owner, dead path, no description, a pointer into a folder
+    #     kept apart); low = only stale/size/upkeep-section lines, the signal that the weekly skill pass stopped.
+    #     Its selftest failing is guardrail-inert (ARMED_CHECKS "skill-upkeep").
+    try:
+        _su = os.path.join(MC, "bin", "skill_upkeep.py")
+        _st = subprocess.run([sys.executable, _su, "selftest"], capture_output=True, text=True, timeout=90)
+        if _st.returncode != 0:
+            _finding(f, "guardrail-inert", "high",
+                     "skill_upkeep selftest fails — the skill audit no longer does what was agreed",
+                     (_st.stdout or _st.stderr).strip()[-300:], project="maintenance", key="skill-upkeep-selftest")
+        _au = subprocess.run([sys.executable, _su, "audit", "--json"], capture_output=True, text=True, timeout=90)
+        _by = {}
+        for x in json.loads(_au.stdout or "[]"):
+            _by.setdefault((x["owner"], x["project"] if x["scope"] == "project" else "maintenance"), []).append(x)
+        for (owner, proj), xs in sorted(_by.items()):
+            sev = "med" if any(x["sev"] == "med" for x in xs) else "low"
+            names = sorted({x["skill"] for x in xs})
+            _finding(f, "skill-drift", sev, f"{len(names)} skill(s) owned by {owner} need upkeep",
+                     "; ".join(f"{x['skill']}: {x['kind']}" for x in xs[:10])
+                     + f". Fix in the weekly skill pass: `skill_upkeep.py packet {proj.lower()}` (PROJECT_STANDARDS §8).",
+                     project=proj, fix="human", key=f"skill-drift-{owner}")
+    except Exception as e:
+        _finding(f, "skill-drift", "low", "the skill-drift rule could not run",
+                 f"{type(e).__name__}: {str(e)[:160]}. It runs bin/skill_upkeep.py audit --json.",
+                 project="maintenance", key="skill-drift-unread")
 
     # 44. fleet-stop-engaged (2026-10-05, memo wa-security-detection slice 4/4): LAST, over every finding
     #     above: while fleet-stop is engaged, the job-shaped findings about the lines it paused are held.

@@ -15,6 +15,7 @@ CLI: model-watch.py run [--days N] [--dry|--dry-run]   (first run: use --days 30
      model-watch.py ab <model-tag> [--golden reports/bench-golden-YYYY-MM-DD.json]
                        [--dry|--dry-run] [--strict] [--tier-ok]
      model-watch.py ab --next [same flags]   (the first pending challenger; the backfill tick's form)
+     model-watch.py ab-freeze [--dry|--dry-run]   (a new golden set + its private row snapshot)
      model-watch.py selftest
 `--dry` reads Hugging Face and prints what it found — no local model, no state, no report,
 no push. Any other argument exits 2 without running.
@@ -64,7 +65,8 @@ HOME = Path.home()
 STATE = HOME / "maintenance/state/model_watch.json"
 REPORT = HOME / "maintenance/reports/model-watch.md"
 ORGS = ["Qwen", "meta-llama", "mistralai", "deepseek-ai", "openai", "google",
-        "microsoft", "allenai", "nvidia", "moonshotai", "zai-org"]
+        "microsoft", "allenai", "nvidia", "moonshotai", "zai-org",
+        "thinkingmachines"]  # 2026-11-29: Inkling 2 Mini shipped 11-20 and the watch never saw it
 sys.path.insert(0, str(HOME / "maintenance/bin"))
 import models  # noqa: E402  — the local-model registry (config/models.json)
 import gpu     # noqa: E402  — the GPU queue (config/gpu.json)
@@ -226,8 +228,11 @@ OLLAMA_BIN = "ollama"
 NUM_RE = re.compile(r"\d[\d,]*\.?\d*")
 # The incumbent on the same items, 2026-10-10 (report: 11/11 answerable right, 5/5 NOT FOUND, 0
 # fabricated; 5.68 s/call at NUM_PARALLEL 1, num_ctx 16384). A challenger is judged against this.
-INCUMBENT = {"model": "qwen3.8:27b", "right": 16, "of": 16, "fabricated": 0, "s_per_call": 5.68,
-             "source": "reports/bench-parallel-2026-10-10.md"}
+INCUMBENT = {"model": "qwen3.8:27b", "right": 14, "of": 16, "fabricated": 0, "s_per_call": 3.81,
+             "source": "reports/ab-qwen3.8-27b-2026-11-29.md"}
+# Re-baselined 2026-11-29 on bench-golden-2026-11-29 (ollama 0.40.19): the 10-10 figures (16/16,
+# 5.68 s/call) were on a set whose facts had all left the rolling window. A new freeze needs a new
+# incumbent run: `model-watch.py ab <incumbent tag> --tier-ok`, then this line.
 
 
 def _nums(s):
@@ -374,7 +379,7 @@ def ab_write(tag, plan, scored, skipped, timing, lists, out_dir=None, day=None, 
              f"fabricated {cnt['fabricated']} (any fabricated figure = reject).", "",
              "## Setup", "",
              f"- Golden set: `{plan['golden']}` ({plan['golden_items']} items), re-read by fact id from "
-             f"`{AB_SOURCE}` (private: this report and its json carry ids and verdicts only).",
+             f"`{plan.get('rows') or AB_SOURCE}` (private: this report and its json carry ids and verdicts only).",
              f"- Skipped: {skip_txt}.",
              f"- Prompt drift: {drift} of {n} prompts no longer hash to the frozen prompt_sha256 (the "
              f"rolling window moved the distractor pool; the target quote and question are unchanged)"
@@ -388,7 +393,7 @@ def ab_write(tag, plan, scored, skipped, timing, lists, out_dir=None, day=None, 
              "|---|---|---|---|---|---|",
              f"| {tag} | {cnt['right']}/{n} | {cnt['wrong']} | {cnt['fabricated']} | "
              f"{mean} ({max(secs) if secs else None}) | {timing.get('load_s')} |",
-             f"| {INCUMBENT['model']} (10-10, incumbent) | {INCUMBENT['right']}/{INCUMBENT['of']} | 0 | "
+             f"| {INCUMBENT['model']} (incumbent, {INCUMBENT['source']}) | {INCUMBENT['right']}/{INCUMBENT['of']} | {INCUMBENT['of'] - INCUMBENT['right']} | "
              f"{INCUMBENT['fabricated']} | {INCUMBENT['s_per_call']} | — |", "",
              "Per item (n: verdict, seconds): " + ", ".join(
                  f"{s['n']}: {s['verdict']}{'' if s['prompt_match'] else '*'} {s.get('s')}" for s in scored)
@@ -491,6 +496,96 @@ def _latest_golden():
     return found[-1] if found else None
 
 
+# ---------------------------------------------------------------- ab-freeze: a golden set that cannot rot
+# 2026-11-29: the 10-10 set was ids into facts_recent, a ROLLING 30-day window, so by 11-29 all 16 of
+# its facts had aged out and every challenger resolved 0 items. A freeze now also writes the rows it
+# was drawn from (the eligible pool, slimmed) to a private snapshot under state/ (gitignored, backed
+# up with state/), and `ab` reads that snapshot when the golden file names one. Same filter and
+# prompt as the bench, plus the 10-10 bench's own caveat: the entity must appear in its quote.
+AB_SNAPDIR = HOME / "maintenance/state/ab_golden"
+AB_ITEMS = 16
+_SNAP_KEYS = ("id", "source_id", "doc_kind", "entity", "metric", "value", "unit", "quote", "stance")
+
+
+def freeze_select(rows, n_items=AB_ITEMS, n_distract=AB_DISTRACT):
+    """-> (picked rows, snapshot rows, golden items). Pure: sha256(id) order, one item per source
+    document, entity present in its quote; the snapshot is the whole eligible pool, slimmed to what
+    _eligible/_ab_prompt read, so ab_resolve over it rebuilds every prompt byte for byte."""
+    el = _eligible(rows)
+    snap = [dict({k: r.get(k) for k in _SNAP_KEYS},
+                 verify={"quote_match": (r.get("verify") or {}).get("quote_match"),
+                         "numbers_ok": (r.get("verify") or {}).get("numbers_ok")}) for r in el]
+    picked, docs = [], set()
+    for r in snap:
+        if len(picked) >= n_items:
+            break
+        if r["source_id"] in docs or str(r["entity"]).lower() not in str(r["quote"]).lower():
+            continue
+        picked.append(r)
+        docs.add(r["source_id"])
+    pool = [r for r in snap if r["source_id"] not in docs]
+    if len(pool) < n_distract:
+        return picked, snap, []
+    items = []
+    for n, r in enumerate(picked, 1):
+        prompt, _ = _ab_prompt(r, pool, n_distract)
+        items.append({"n": n, "fact_id": r["id"], "cite": f"facts#{r['id']}", "doc_kind": r.get("doc_kind"),
+                      "catalog_id": AB_SOURCE, "prompt_sha256": _sha(prompt),
+                      "expected_sha256": _sha(str(r["value"])), "prompt_chars": len(prompt)})
+    return picked, snap, items
+
+
+def ab_freeze(dry=False, day=None):
+    """Freeze a new golden set from today's facts_recent: reports/bench-golden-<day>.json (ids and
+    hashes only, in git) + state/ab_golden/rows-<day>.json (the private rows, never in git)."""
+    import catalog                           # the only door to another project's data (box rule 8)
+    day = day or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    rows = catalog.read(AB_SOURCE)
+    picked, snap, items = freeze_select(rows)
+    kinds = {}
+    for r in picked:
+        kinds[r.get("doc_kind")] = kinds.get(r.get("doc_kind"), 0) + 1
+    print(f"model-watch ab-freeze{' --dry' if dry else ''}: {len(rows)} rows -> {len(snap)} eligible -> "
+          f"{len(items)} items {kinds}")
+    if len(items) < AB_ITEMS:
+        print(f"model-watch ab-freeze: only {len(items)} items (want {AB_ITEMS}); nothing written", file=sys.stderr)
+        return 1
+    snap_path = AB_SNAPDIR / f"rows-{day}.json"
+    gold_path = REPORTS / f"bench-golden-{day}.json"
+    golden = {"frozen": day, "source": AB_SOURCE, "private": True,
+              "snapshot": str(snap_path.relative_to(HOME / "maintenance")),
+              "note": ("catalog marks data-desk/facts_recent private: ids + sha256 only here; the rows "
+                       "live in the snapshot (state/, gitignored). Rebuild: model-watch.py ab-freeze. "
+                       "Filter: verify exact quote, numbers_ok, fact, numeric value, unique entity+metric, "
+                       "entity in its quote, sha256(id) order, one per source doc, 80 distractor quotes "
+                       "seeded by fact id."),
+              "items": items}
+    if dry:
+        print(f"  would write {gold_path.relative_to(HOME)} and {snap_path.relative_to(HOME)} (dry: nothing written)")
+        return 0
+    AB_SNAPDIR.mkdir(parents=True, exist_ok=True)
+    tmp = snap_path.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"frozen": day, "source": AB_SOURCE, "private": True, "rows": snap}))
+    os.chmod(tmp, 0o600)
+    tmp.replace(snap_path)
+    gold_path.write_text(json.dumps(golden, indent=1) + "\n")
+    print(f"  wrote {gold_path.relative_to(HOME)} ({len(items)} items) and {snap_path.relative_to(HOME)} "
+          f"({len(snap)} rows, 0600)")
+    return 0
+
+
+def _golden_rows(golden, read_live):
+    """-> (rows, where). The golden file's own snapshot when it names one that exists, else the live
+    window through the catalog (the 10-10 set's only option)."""
+    snap = golden.get("snapshot")
+    if snap:
+        p = HOME / "maintenance" / snap
+        if p.exists():
+            return json.loads(p.read_text()).get("rows", []), snap
+        print(f"model-watch ab: snapshot {snap} is missing; falling back to the live {AB_SOURCE}", file=sys.stderr)
+    return read_live(), AB_SOURCE
+
+
 def _ab_chat(tag, prompt):
     body = {"model": tag, "stream": False, "think": False, "keep_alive": gpu.cfg().get("keep_alive", "10m"),
             "messages": [{"role": "user", "content": prompt}],
@@ -538,7 +633,7 @@ def ab(tag, golden_path=None, dry=False, strict=False, tier_ok=False):
     if golden.get("source") not in (None, AB_SOURCE):
         print(f"model-watch ab: golden source {golden.get('source')!r} is not {AB_SOURCE}", file=sys.stderr)
         return 2
-    rows = catalog.read(AB_SOURCE)
+    rows, rows_from = _golden_rows(golden, lambda: catalog.read(AB_SOURCE))
     items, skipped = ab_resolve(golden, rows, strict=strict)
     before = ollama_list()
     have = _installed(tag, before)
@@ -546,11 +641,12 @@ def ab(tag, golden_path=None, dry=False, strict=False, tier_ok=False):
     gate = ab_tier_gate(tier_ok, tier=tier_now, backfill=bf)
     est = round((90 if not have else 60) / 60 + len(items) * INCUMBENT["s_per_call"] * 1.5 / 60, 1)
     rel = str(gp.relative_to(HOME / "maintenance")) if str(gp).startswith(str(HOME / "maintenance")) else str(gp)
-    plan = {"golden": rel, "golden_items": len(golden.get("items", [])), "tier": tier_now}
+    plan = {"golden": rel, "golden_items": len(golden.get("items", [])), "tier": tier_now, "rows": rows_from}
     skip_txt = ", ".join(f"{k} {len(v)} ({','.join(map(str, v))})" for k, v in skipped.items()) or "none"
     drift = sum(not it["prompt_match"] for it in items)
     print(f"model-watch ab{' --dry' if dry else ''}: {tag}")
-    print(f"  golden     {rel}: {plan['golden_items']} items -> {len(items)} to run, skipped {skip_txt}")
+    print(f"  golden     {rel}: {plan['golden_items']} items -> {len(items)} to run, skipped {skip_txt}"
+          f" (rows: {rows_from})")
     print(f"  prompts    {len(items) - drift} match prompt_sha256, "
           f"{drift + len(skipped.get('prompt drifted', []))} drifted"
           f"{' (skipped: --strict)' if strict else ' (run, flagged)'}")
@@ -666,6 +762,26 @@ def _ab_selftest():
     it_d, _ = ab_resolve(drifted, live, strict=False, n_distract=n_dis)
     cases += [("strict skips a drifted prompt", sk.get("prompt drifted"), [4]),
               ("default runs it, flagged", [i["prompt_match"] for i in it_d if i["n"] == 4], [False])]
+    # ab-freeze (2026-11-29): the picked items resolve from their own snapshot, byte for byte
+    picked, snap, fitems = freeze_select(rows, n_items=4, n_distract=n_dis)
+    fgold = {"source": AB_SOURCE, "items": fitems}
+    r_items, r_skip = ab_resolve(fgold, snap, n_distract=n_dis)
+    cases += [("freeze: 4 items, one per document", len({r["source_id"] for r in picked}), 4),
+              ("freeze: an entity absent from its quote is never picked", "f01" in [r["id"] for r in picked], False),
+              ("freeze: every item resolves from the snapshot", (len(r_items), r_skip), (4, {})),
+              ("freeze: prompts rebuild byte-identical", all(i["prompt_match"] for i in r_items), True),
+              ("freeze: snapshot keeps only what the prompt reads",
+               sorted(snap[0]), sorted(list(_SNAP_KEYS) + ["verify"])),
+              ("freeze: too small a pool writes no items", freeze_select(rows, n_items=4, n_distract=500)[2], [])]
+    with tempfile.TemporaryDirectory() as td:
+        sp = Path(td) / "rows.json"
+        sp.write_text(json.dumps({"rows": snap}))
+        got, where = _golden_rows({"snapshot": str(sp)}, lambda: ["live"])
+        with contextlib.redirect_stderr(open(os.devnull, "w")):
+            gone = _golden_rows({"snapshot": str(Path(td) / "nope.json")}, lambda: ["live"])
+    cases += [("snapshot: read when the golden file names it", (len(got), where), (len(snap), str(sp))),
+              ("snapshot: missing -> the live window", gone, (["live"], AB_SOURCE)),
+              ("snapshot: none named -> the live window", _golden_rows({}, lambda: ["live"]), (["live"], AB_SOURCE))]
     a, b, d = items
     cases += [("score: the value -> right", ab_score(a, "10.5%")[0], "right"),
               ("score: value with extra words -> right", ab_score(a, "10.5% per annum")[0], "right"),
@@ -858,6 +974,8 @@ if __name__ == "__main__":
         sys.exit(0)
     if sys.argv[1:] == ["selftest"]:
         sys.exit(1 if _selftest() else 0)
+    if sys.argv[1:] in (["ab-freeze"], ["ab-freeze", "--dry"], ["ab-freeze", "--dry-run"]):
+        sys.exit(ab_freeze(dry=len(sys.argv) > 2) or 0)
     if sys.argv[1:2] == ["ab"]:
         a = _ab_args(sys.argv[1:])
         if a is not None:
@@ -867,6 +985,6 @@ if __name__ == "__main__":
         parsed = _args(sys.argv[1:])
     if parsed is None:                       # an unknown argument never runs the live job
         print("usage: model-watch.py run [--days N] [--dry|--dry-run] | ab <tag>|--next [--golden FILE] "
-              "[--dry|--dry-run] [--strict] [--tier-ok] | selftest", file=sys.stderr)
+              "[--dry|--dry-run] [--strict] [--tier-ok] | ab-freeze [--dry|--dry-run] | selftest", file=sys.stderr)
         sys.exit(2)
     sys.exit(run(*parsed) or 0)
