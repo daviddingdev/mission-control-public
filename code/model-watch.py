@@ -387,7 +387,7 @@ def ab_write(tag, plan, scored, skipped, timing, lists, out_dir=None, day=None, 
              f"- Asked as the 10-10 bench did: /api/chat, temperature 0, think off, num_predict "
              f"{AB_PREDICT}, num_ctx {AB_CTX}, one call at a time, each under gpu.slot "
              f"(job `{AB_JOB}`, tier {plan.get('tier')}). One warm-up call (the load) first, not scored.",
-             f"- Pulled for this run: {'yes, and removed after' if plan.get('pulled') else 'no (already installed)'}.",
+             f"- Pulled for this run: {'yes, and removed after' if plan.get('pulled') else 'no (already installed)' if plan.get('installed', True) else 'no: the pull did not finish'}.",
              "", "## Results", "",
              "| model | right | wrong | fabricated | s/call mean (max) | load s |",
              "|---|---|---|---|---|---|",
@@ -452,6 +452,75 @@ def ab_note_blocked(tag, text, path=None, version=None):
         return True
     except OSError:
         return False
+
+
+# Fit gate (2026-11-30, decision:f806c7dd): the box has ~121 GiB of UNIFIED memory, shared by the GPU, the
+# OS and every service. qwen3.8-flash-next:125b-a6b-q4_K_M is 120 GB of layers: its pull ran 4 h into the
+# timeout (11-29) and, finished, its load would have taken the whole box's memory. Weights above AB_MAX_GB are
+# refused BEFORE the pull (the registry manifest's layer sizes) and, when the size is only known after it,
+# before the load. gpt-oss:120b (65 GB) is the largest model the box serves today.
+AB_MAX_GB = 90
+REGISTRY = "https://registry.ollama.ai/v2"
+
+
+class _TooBig(Exception):
+    """Raised inside ab()'s try when a pulled model is over AB_MAX_GB: the finally removes it unloaded."""
+
+
+def registry_size_gb(tag, fetch=None):
+    """Total layer size in GB of `tag` from the ollama registry's manifest, or None when it cannot be read
+    (an hf.co/ tag, no network, an odd answer): the after-pull check in ab() is the fallback."""
+    if tag.startswith(("hf.co/", "huggingface.co/")):
+        return None
+    name, _, ver = tag.partition(":")
+    path = name if "/" in name else f"library/{name}"
+    url = f"{REGISTRY}/{path}/manifests/{ver or 'latest'}"
+    try:
+        if fetch:
+            d = fetch(url)
+        else:
+            req = urllib.request.Request(url, headers={
+                "Accept": "application/vnd.docker.distribution.manifest.v2+json"})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                d = json.loads(r.read())
+        return round(sum(int(x["size"]) for x in d["layers"]) / 1e9, 1)
+    except Exception:
+        return None
+
+
+def list_size_gb(tag, run=subprocess.run):
+    """The SIZE column of `ollama list` for an installed tag, in GB, or None."""
+    try:
+        r = run([OLLAMA_BIN, "list"], capture_output=True, text=True, timeout=30)
+        for ln in (r.stdout or "").splitlines()[1:]:
+            p = ln.split()
+            if len(p) >= 4 and p[0] == tag:
+                mult = {"GB": 1, "MB": 1e-3, "TB": 1e3}.get(p[3].upper())
+                return round(float(p[2]) * mult, 1) if mult else None
+    except Exception:
+        return None
+    return None
+
+
+def ab_write_refused(tag, size_gb, how, out_dir=None, day=None):
+    """reports/ab-<tag>-<date>.md for a challenger that cannot run on the box. Not -partial: it IS the
+    record, so ab --next (and backfill_probe's copy of the rule) move on instead of retrying it daily."""
+    out_dir = Path(out_dir or REPORTS)
+    day = day or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    stem = f"ab-{_tag_slug(tag)}-{day}"
+    md_path, js_path = out_dir / f"{stem}.md", out_dir / f"{stem}.json"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    js_path.write_text(json.dumps({"model": tag, "date": day, "verdict": "too big for the box",
+                                   "size_gb": size_gb, "max_gb": AB_MAX_GB, "checked": how,
+                                   "items_run": 0}, indent=1) + "\n")
+    md_path.write_text("\n".join([
+        f"# ab — {tag} ({day})", "",
+        f"**Verdict: too big for the box.** {size_gb} GB of weights ({how}) against a limit of {AB_MAX_GB} GB: "
+        "the Spark's ~121 GiB of memory is shared by the GPU, the OS and every service, so the load would "
+        "take the box down. Not scored; no golden item was asked.", "",
+        "To test it anyway: a smaller quant as a new challenger in config/models.json, or raise AB_MAX_GB in "
+        "bin/model-watch.py with the reason, then delete this report.", ""]))
+    return md_path, js_path
 
 
 def ab_tier_gate(tier_ok, env=None, tier=None, backfill=None):
@@ -664,7 +733,14 @@ def ab(tag, golden_path=None, dry=False, strict=False, tier_ok=False):
     if not items:
         print("model-watch ab: no golden item resolves; nothing to score", file=sys.stderr)
         return 1
-    pulled, scored, timing, rc = False, [], {}, 0
+    size, how = (list_size_gb(tag), "ollama list") if have else (registry_size_gb(tag), "registry manifest")
+    print(f"  fits       {size if size is not None else '?'} GB of weights ({how}), limit {AB_MAX_GB} GB -> "
+          + ("REFUSED: too big for the box" if size and size > AB_MAX_GB else "ok"))
+    if size and size > AB_MAX_GB:
+        md, _ = ab_write_refused(tag, size, how)
+        print(f"model-watch ab: too big for the box -> {md.relative_to(HOME)} (+ .json)")
+        return 0
+    pulled, scored, timing, rc, too_big = False, [], {}, 0, False
     try:
         if not have:
             r = subprocess.run([OLLAMA_BIN, "pull", tag], capture_output=True, text=True, timeout=4 * 3600)
@@ -673,6 +749,11 @@ def ab(tag, golden_path=None, dry=False, strict=False, tier_ok=False):
                 ab_note_blocked(tag, (r.stderr or "") + (r.stdout or ""))
                 return 1
             pulled = True
+            size = size or list_size_gb(tag)     # the registry could not say: check before the load
+            if size and size > AB_MAX_GB:
+                ab_write_refused(tag, size, "ollama list, after the pull")
+                print(f"model-watch ab: too big for the box ({size} GB), removed without loading", file=sys.stderr)
+                raise _TooBig()
         t = time.time()
         _ab_call(tag, items[0]["prompt"])            # the load, not scored
         timing["load_s"] = round(time.time() - t, 1)
@@ -682,6 +763,8 @@ def ab(tag, golden_path=None, dry=False, strict=False, tier_ok=False):
             scored.append({"n": it["n"], "fact_id": it["fact_id"], "doc_kind": it["doc_kind"],
                            "verdict": v, "fab": fab, "prompt_match": it["prompt_match"], "s": s})
             print(f"  {it['n']:>2} {v:<10} {s:>6.2f}s", flush=True)
+    except _TooBig:
+        too_big = True
     except Exception as e:
         print(f"model-watch ab: run stopped: {type(e).__name__}: {e}", file=sys.stderr)
         rc = 1
@@ -694,7 +777,9 @@ def ab(tag, golden_path=None, dry=False, strict=False, tier_ok=False):
     diff = {"added": sorted(set(after) - set(before)), "removed": sorted(set(before) - set(after)),
             "id_changed": sorted(k for k in set(before) & set(after) if before[k] != after[k])}
     lists = {"before": before, "after": after, "unchanged": after == before, "diff": diff}
-    plan["pulled"] = pulled
+    plan["pulled"], plan["installed"] = pulled, have
+    if too_big:                              # its report is already written; nothing was scored
+        return 1 if after != before else 0
     md, js = ab_write(tag, plan, scored, skipped, timing, lists, partial=rc != 0)
     print(f"model-watch ab: {ab_verdict(scored)} -> {md.relative_to(HOME)} (+ .json)")
     if after != before:
@@ -807,7 +892,20 @@ def _ab_selftest():
     have = ollama_list(run=fake)
     cases += [("ollama list parses name -> id", have, {"qwen3.8:27b": "2213", "llama3.2:3b": "a80c"}),
               ("installed: exact tag", _installed("qwen3.8:27b", have), True),
-              ("installed: a missing tag", _installed("qwen3.8-flash-next", have), False)]
+              ("installed: a missing tag", _installed("qwen3.8-flash-next", have), False),
+              ("fits: the registry manifest's layers summed in GB",
+               registry_size_gb("qwen3.8-flash-next:125b-a6b-q4_K_M", fetch=lambda u: {"layers": [
+                   {"size": 119150722112}, {"size": 907542784}]}), 120.1),
+              ("fits: the manifest url for a library tag",
+               registry_size_gb("qwen3.8:27b", fetch=lambda u: {"layers": [{"size": len(u)}]}) is not None
+               and registry_size_gb("x:1b", fetch=lambda u: (_ for _ in ()).throw(ValueError(u))) is None, True),
+              ("fits: an hf.co tag is unknown (the after-pull check decides)",
+               registry_size_gb("hf.co/org/M:Q6_K", fetch=lambda u: {"layers": [{"size": 1}]}), None),
+              ("fits: ollama list SIZE in GB", (list_size_gb("qwen3.8:27b", run=fake),
+                                                list_size_gb("llama3.2:3b", run=fake),
+                                                list_size_gb("nope:1b", run=fake)), (17.0, 2.0, None)),
+              ("fits: 120 GB is over the limit, the 65 GB gpt-oss is not", (120.1 > AB_MAX_GB, 65 > AB_MAX_GB),
+               (True, False))]
     d_out = tempfile.mkdtemp()
     try:
         scored = [{"n": it["n"], "fact_id": it["fact_id"], "doc_kind": it["doc_kind"], "prompt_match": True,
@@ -828,6 +926,10 @@ def _ab_selftest():
                             out_dir=d_out, day="2026-10-12", partial=True)[0].name,
                    "ab-qwen3.8-flash-next-2026-10-12-partial.md"),
                   ("report: the fabricated item makes it reject", row["verdict"], "reject"),
+                  ("report: a pull that did not finish never says 'already installed'",
+                   "the pull did not finish" in ab_write("x:1b", {"golden": "g", "golden_items": 0, "installed": False},
+                                                         [], {}, {}, {"unchanged": True}, out_dir=d_out,
+                                                         day="2026-10-12", partial=True)[0].read_text(), True),
                   ("report: json keeps ids and verdicts", [(i["fact_id"], i["verdict"]) for i in row["items"]],
                    [("f00", "right"), ("f01", "right"), ("f03", "fabricated")]),
                   ("report: no private text in md or json", [p for p in private if p in blob], []),
@@ -873,6 +975,14 @@ def _ab_selftest():
         ab_write("qwen3.8-flash-next:1b", {"golden": "g", "golden_items": 0}, [], {}, {}, {"unchanged": True},
                  out_dir=rep_dir, day="2026-10-12")
         cases += [("next: a longer tag's report leaves its prefix pending", ab_next(reg, rep_dir)[1], ["qwen3.8"]),
+                  ("next: agrees with the probe (prefix case)", agree(), True)]
+        md_r, _ = ab_write_refused("qwen3.8", 120.1, "registry manifest", out_dir=rep_dir, day="2026-10-13")
+        cases += [("refused: a too-big report is not -partial and marks it done", (md_r.name, ab_next(reg, rep_dir)),
+                   ("ab-qwen3.8-2026-10-13.md", (None, []))),
+                  ("refused: the probe agrees (too big = done)", agree(), True)]
+        md_r.unlink()
+        (rep_dir / "ab-qwen3.8-2026-10-13.json").unlink()
+        cases += [("refused: removing it makes the tag pending again", ab_next(reg, rep_dir)[1], ["qwen3.8"]),
                   ("next: agrees with the probe (prefix case)", agree(), True)]
         ab_write("qwen3.8", {"golden": "g", "golden_items": 0}, [], {}, {}, {"unchanged": True},
                  out_dir=rep_dir, day="2026-10-13")

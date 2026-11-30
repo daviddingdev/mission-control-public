@@ -462,8 +462,8 @@ def _needs_item(status):
 
 def _is_davids(r):
     """A needs-david ledger row that is David's under the 2026-10-04 gate: its Status STARTS with needs-david
-    (tt_now.parse_needs_david) and it is one of his seven classes (tt_decide.memo_tier: a class tag, target
-    stocks, a public push). An untagged row is team work: the memo pass decides it, so it never makes a
+    (tt_now.parse_needs_david) and it is one of his three classes (tt_decide.memo_tier: money, only-you,
+    major; since 2026-11-29). An untagged row is team work: the memo pass decides it, so it never makes a
     project "needs you". When the dashboard modules will not load, any needs-david row counts, as before."""
     try:
         if f"{MC}/dashboard" not in sys.path:
@@ -694,12 +694,13 @@ def _leads_selftest(check):
           {"ts": sun - 2 * day, "slug": "maintenance", "mode": "inbox", "state": "ok", "claude": True, "commits": 0},
           {"ts": sun - 20 * day, "slug": "poker", "mode": "weekly", "state": "ok", "claude": True, "commits": 9}]
     rows = [{"date": "2026-10-10", "memo": "first-draft", "target": "thesis",
-             "status": "**needs-david [taste] — pick the first draft** (two options in the memo)"},
+             "status": "**needs-david [major] — pick the first draft** (two options in the memo)"},
             {"date": "2026-09-29", "memo": "teal", "target": "poker-appstore",
-             "status": "needs-david [taste] — keep the teal accent? Item 1 implemented"},
+             "status": "needs-david [only-you] — keep the teal accent? Item 1 implemented"},
             # untagged = team work since 2026-10-04: the memo pass decides it, hbs does not "need you"
             {"date": "2026-10-10", "memo": "workbooks", "target": "hbs",
              "status": "needs-david — who updates the text? (1) hbs_lead (2) leave it · if nothing: (1)"},
+            # an untagged Stocks row is team tier since 2026-11-29 (three classes: money, only-you, major)
             {"date": "2026-10-11", "memo": "x", "target": "stocks", "status": "needs-david — not a lead project"},
             {"date": "2026-10-09", "memo": "y", "target": "poker", "status": "**verified 2026-10-09**"}]
     inst = {r["slug"]: sun - 15 * day for r in ros}
@@ -709,10 +710,10 @@ def _leads_selftest(check):
     check("LEADS: the question is the bolded span, else the text after the marker (the class tag is not the question)",
           [_needs_item(rows[0]["status"]), _needs_item(rows[1]["status"]), _needs_item("needs-david")],
           ["pick the first draft", "keep the teal accent? Item 1 implemented", None])
-    check("WEEK: only a David-tier needs-david row (a class tag, Stocks, a public push) makes a project need him; an "
+    check("WEEK: only a David-tier needs-david row (money, only-you, major) makes a project need him; an "
           "untagged one is team work; a row that only mentions the word is none",
           [_is_davids(r) for r in rows] + [_is_davids({"target": "poker", "status": "**verified** (was needs-david)"})],
-          [True, True, False, True, False, False])
+          [True, True, False, False, False, False])
     check("LEADS: in the pilot every lead project is named with its outcome", " · ".join(
         x.strip() for x in got[1:]).split(" · "),
           ["data-desk run failed", "hbs ran out of time", "maintenance memos handled", "poker nothing needed",
@@ -943,8 +944,20 @@ def main():
         return
     subprocess.run([f"{MC}/bin/notify.sh", "--tier", "actionable", "maintenance",
                     "Daily rollup", digest], timeout=30)
+    # The log line names the rollup's sections, never quotes one (2026-11-30): a quoted
+    # "BROKEN  Data Desk: library failed to import" read the Narrator itself as failed on the fleet.
     print(f"{time.strftime('%F %T')} rollup: {n_held} held, {n_pushed} pushed — "
-          f"{digest.splitlines()[1][:80]}")
+          f"sections: {_sections(digest)}")
+
+
+def _sections(digest):
+    """The section labels a rollup carries (DECIDE, BROKEN, AGENTS, ...), in order, once each."""
+    seen = []
+    for ln in digest.splitlines()[1:]:
+        m = re.match(r"([A-Z]{3,})(?:\s|$)", ln)
+        if m and m.group(1) not in seen:
+            seen.append(m.group(1))
+    return ", ".join(seen) or "none"
 
 
 if __name__ == "__main__":
