@@ -1176,6 +1176,13 @@ ARMED_CHECKS = (
               "(public, money, Stocks, deletes, ports, accounts, security never auto-resolve) and its argv",
      "requires": ("bin/decisions.py", "dashboard/tt_decide.py", "bin/memo-process.py"),
      "titles": ("the auto-fix policy's selftests fail — {} could act for David where it must not",)},
+    {"id": "dashguard", "control": "dashboard fixer (every dashboard looked at each 10 min; restart, then a repair session)",
+     "layer": "corrective", "standard": "—",
+     "check": "`dashguard.py selftest` (the ladder on fixtures: watch, restart, one repair at a time, the gap, the daily cap, "
+              "the one push, the evening wait, argv exit 2, the prompt filled) · state/dashguard.json looked at in the last hour",
+     "requires": ("bin/dashguard.py", "prompts/dashboard_repair.md", "config/dashboards.json"),
+     "titles": ("dashguard selftest fails — a broken dashboard may get no restart and no fixer",
+                "the dashboard fixer is not looking")},
     {"id": "deadman", "control": "dead-box alarm (one scheduled ntfy.sh message the watchdog keeps pushing back)",
      "layer": "detective", "standard": "—",
      "check": "`healthcheck.sh selftest` (plan, arm, cancel and the ledger rows on a stub curl) · state/deadman.json "
@@ -3602,6 +3609,25 @@ def audit(c=None):
                  "claude-relogin selftest fails — the phone sign-in canary or its re-sign-in can misread",
                  "run `python3 ~/maintenance/bin/claude-relogin.py selftest`; each FAIL line names the "
                  "case. Until it passes, a dead phone sign-in can sit unseen again. Its output: " + _out)
+
+    # The dashboard fixer (2026-12-01, David: "they should never be down and when they get down an agent
+    # should spawn to fix"): the ladder's selftest, and a look in the last hour — no look = nothing watches.
+    _ok, _out = _selfcheck(["dashguard.py", "selftest"], "ALL PASS")
+    if not _ok:
+        _finding(f, "guardrail-inert", "high",
+                 "dashguard selftest fails — a broken dashboard may get no restart and no fixer",
+                 "run `python3 ~/maintenance/bin/dashguard.py selftest`; each FAIL line names the case. Its output: " + _out)
+    try:
+        with open(os.path.join(STATE, "dashguard.json")) as fh:
+            _dg_last = float(json.load(fh).get("_last_run") or 0)
+    except Exception:
+        _dg_last = 0
+    if time.time() - _dg_last > 3600:
+        _dg_why = ("state/dashguard.json is missing or has no look" if not _dg_last else
+                   f"its last look was {int((time.time() - _dg_last) // 60)} min ago")
+        _finding(f, "guardrail-inert", "high", "the dashboard fixer is not looking",
+                 _dg_why + ". The cron line `bin/dashguard.py run` (every 10 min, CRON_REGISTRY) should look at every dashboard; "
+                 "check `crontab -l | grep dashguard` and logs/dashguard.log.")
 
     # Always-on user units (2026-09-28 for :8900; every repo-linked unit since 2026-10-01 —
     # proposals/2026-09-28_always-on-under-systemd.md, PROJECT_STANDARDS §4). A user unit is what

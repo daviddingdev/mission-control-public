@@ -158,6 +158,26 @@ def scan(seen, days, fetch=None):
     return fresh, checked, errors
 
 
+def _commit_new(paths, msg, repo=None):
+    """Commit this run's NEW report files by path (`git add` + `git commit -- <paths>`), only those that are
+    untracked: the backfill's A/B reports sat untracked for days (2026-12-01). Never a file git already
+    tracks (someone may be editing it), never anything else in the tree. Never raises."""
+    repo = str(repo or HOME / "maintenance")
+    try:
+        rel = [str(Path(x).relative_to(repo)) for x in paths]
+        st = subprocess.run(["git", "-C", repo, "status", "--porcelain", "--", *rel],
+                            capture_output=True, text=True, timeout=10)
+        new = [ln[3:] for ln in st.stdout.splitlines() if ln.startswith("?? ")]
+        if st.returncode or not new:
+            return False
+        subprocess.run(["git", "-C", repo, "add", "--", *new], capture_output=True, timeout=10)
+        r = subprocess.run(["git", "-C", repo, "commit", "-q", "-m", msg, "--", *new],
+                           capture_output=True, timeout=30)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
 def _report_clean():
     """True when reports/model-watch.md has no uncommitted change, so the lines this run appends are
     the only change and may be committed by path (the 10-05 run's lines sat uncommitted for 2 days)."""
@@ -329,14 +349,20 @@ def ab_score(item, ans):
 
 
 def ab_verdict(scored):
-    """reject on ANY fabricated figure (the Nemotron rule); else below or at the incumbent's accuracy."""
+    """reject on ANY fabricated figure (the Nemotron rule); else below or at the incumbent's accuracy.
+    Inconclusive when nothing was right and at least half the answers ran into the num_predict cap
+    (2026-12-01: inkling-2-mini scored 0/16 with every call at exactly 48 output tokens: a model that
+    talks or thinks before the value is cut off, which measures the cap, not the model)."""
     n = len(scored)
     fab = sum(s["verdict"] == "fabricated" for s in scored)
     right = sum(s["verdict"] == "right" for s in scored)
+    capped = sum(bool(s.get("capped")) for s in scored)
     if fab:
         return "reject"
     if not n:
         return "no items"
+    if not right and capped * 2 >= n:
+        return f"inconclusive: {capped} of {n} answers hit the {AB_PREDICT}-token cap"
     inc = INCUMBENT["right"] / INCUMBENT["of"]
     return "matches incumbent" if right / n >= inc else "below incumbent"
 
@@ -369,7 +395,8 @@ def ab_write(tag, plan, scored, skipped, timing, lists, out_dir=None, day=None, 
            "ollama_list_unchanged": lists.get("unchanged"),
            "items": [{"n": s["n"], "fact_id": s["fact_id"], "doc_kind": s.get("doc_kind"),
                       "verdict": s["verdict"], "fabricated_count": len(s.get("fab") or []),
-                      "prompt_match": s["prompt_match"], "s": s.get("s")} for s in scored]}
+                      "prompt_match": s["prompt_match"], "s": s.get("s"),
+                      "capped": bool(s.get("capped"))} for s in scored]}
     out_dir.mkdir(parents=True, exist_ok=True)
     js_path.write_text(json.dumps(row, indent=1) + "\n")
     skip_txt = ", ".join(f"{k}: {len(v)} (items {', '.join(map(str, sorted(v)))})"
@@ -396,8 +423,10 @@ def ab_write(tag, plan, scored, skipped, timing, lists, out_dir=None, day=None, 
              f"| {INCUMBENT['model']} (incumbent, {INCUMBENT['source']}) | {INCUMBENT['right']}/{INCUMBENT['of']} | {INCUMBENT['of'] - INCUMBENT['right']} | "
              f"{INCUMBENT['fabricated']} | {INCUMBENT['s_per_call']} | — |", "",
              "Per item (n: verdict, seconds): " + ", ".join(
-                 f"{s['n']}: {s['verdict']}{'' if s['prompt_match'] else '*'} {s.get('s')}" for s in scored)
-             + ("  (* prompt drifted)" if drift else ""), "",
+                 f"{s['n']}: {s['verdict']}{'' if s['prompt_match'] else '*'}{'^' if s.get('capped') else ''} {s.get('s')}"
+                 for s in scored)
+             + ("  (* prompt drifted)" if drift else "")
+             + ("  (^ the answer hit the num_predict cap)" if any(s.get("capped") for s in scored) else ""), "",
              "## ollama list, before and after", "",
              "Unchanged (name + id)." if lists.get("unchanged") else
              f"**CHANGED.** before {len(lists.get('before') or {})} models, after "
@@ -673,8 +702,9 @@ def _ab_chat(tag, prompt):
         raise
 
 
-def _ab_call(tag, prompt):
-    """One call under the slot. -> (answer, seconds of inference). No slot -> RuntimeError: a
+def _ab_call(tag, prompt, meta=None):
+    """One call under the slot. -> (answer, seconds of inference); `meta`, a dict, gets `capped` (the
+    answer stopped at num_predict: ollama's done_reason "length"). No slot -> RuntimeError: a
     backfill run that bypasses the queue would take the card from the work it exists to yield to."""
     t0 = time.time()
     with gpu.slot(job=AB_JOB, model=tag, proj="maintenance") as g:
@@ -687,6 +717,8 @@ def _ab_call(tag, prompt):
                      output_tokens=d.get("eval_count"), seconds=hold,
                      wait_s=max(0.0, t_grant - t0), hold_s=hold)
     ans = re.sub(r"<think>.*?</think>", "", (d.get("message") or {}).get("content", ""), flags=re.S)
+    if meta is not None:
+        meta["capped"] = d.get("done_reason") == "length" or (d.get("eval_count") or 0) >= AB_PREDICT
     return ans.strip(), round(hold, 2)
 
 
@@ -737,8 +769,9 @@ def ab(tag, golden_path=None, dry=False, strict=False, tier_ok=False):
     print(f"  fits       {size if size is not None else '?'} GB of weights ({how}), limit {AB_MAX_GB} GB -> "
           + ("REFUSED: too big for the box" if size and size > AB_MAX_GB else "ok"))
     if size and size > AB_MAX_GB:
-        md, _ = ab_write_refused(tag, size, how)
+        md, js = ab_write_refused(tag, size, how)
         print(f"model-watch ab: too big for the box -> {md.relative_to(HOME)} (+ .json)")
+        _commit_new([md, js], f"model-watch ab: {tag}: too big for the box")
         return 0
     pulled, scored, timing, rc, too_big = False, [], {}, 0, False
     try:
@@ -758,10 +791,12 @@ def ab(tag, golden_path=None, dry=False, strict=False, tier_ok=False):
         _ab_call(tag, items[0]["prompt"])            # the load, not scored
         timing["load_s"] = round(time.time() - t, 1)
         for it in items:
-            ans, s = _ab_call(tag, it["prompt"])
+            meta = {}
+            ans, s = _ab_call(tag, it["prompt"], meta)
             v, fab = ab_score(it, ans)
             scored.append({"n": it["n"], "fact_id": it["fact_id"], "doc_kind": it["doc_kind"],
-                           "verdict": v, "fab": fab, "prompt_match": it["prompt_match"], "s": s})
+                           "verdict": v, "fab": fab, "prompt_match": it["prompt_match"], "s": s,
+                           "capped": meta.get("capped", False)})
             print(f"  {it['n']:>2} {v:<10} {s:>6.2f}s", flush=True)
     except _TooBig:
         too_big = True
@@ -782,6 +817,7 @@ def ab(tag, golden_path=None, dry=False, strict=False, tier_ok=False):
         return 1 if after != before else 0
     md, js = ab_write(tag, plan, scored, skipped, timing, lists, partial=rc != 0)
     print(f"model-watch ab: {ab_verdict(scored)} -> {md.relative_to(HOME)} (+ .json)")
+    _commit_new([md, js], f"model-watch ab: {tag}: {ab_verdict(scored)}")
     if after != before:
         print(f"model-watch ab: ollama list CHANGED: {diff}", file=sys.stderr)
         return 1
@@ -880,7 +916,24 @@ def _ab_selftest():
     cases += [("verdict: all right -> matches incumbent", ab_verdict(clean), "matches incumbent"),
               ("verdict: one wrong -> below incumbent", ab_verdict(clean[:2] + [{"verdict": "wrong"}]),
                "below incumbent"),
-              ("verdict: one fabricated -> reject", ab_verdict(clean + [{"verdict": "fabricated"}]), "reject")]
+              ("verdict: one fabricated -> reject", ab_verdict(clean + [{"verdict": "fabricated"}]), "reject"),
+              ("verdict: none right, all capped -> inconclusive, not below incumbent",
+               ab_verdict([{"verdict": "wrong", "capped": True}] * 4).startswith("inconclusive: 4 of 4"), True),
+              ("verdict: none right, few capped -> below incumbent",
+               ab_verdict([{"verdict": "wrong", "capped": True}] + [{"verdict": "wrong"}] * 3), "below incumbent"),
+              ("verdict: capped but fabricated -> still reject",
+               ab_verdict([{"verdict": "fabricated", "capped": True}] * 2), "reject")]
+    with tempfile.TemporaryDirectory(prefix="mw-commit.") as gt:
+        g = lambda *a: subprocess.run(["git", "-C", gt, *a], capture_output=True, text=True)
+        g("init", "-q"); g("config", "user.email", "t@t"); g("config", "user.name", "t")
+        Path(gt, "old.md").write_text("a\n"); g("add", "old.md"); g("commit", "-q", "-m", "x")
+        Path(gt, "old.md").write_text("someone's edit\n"); Path(gt, "new.md").write_text("report\n")
+        Path(gt, "other.md").write_text("not ours\n")
+        done = _commit_new([Path(gt, "new.md"), Path(gt, "old.md")], "t", repo=gt)
+        porc = g("status", "--porcelain").stdout
+        cases += [("commit-new: commits only this run's untracked report, by path",
+                   (done, " M old.md" in porc, "?? other.md" in porc, "new.md" in porc), (True, True, True, False)),
+                  ("commit-new: nothing new -> no commit", _commit_new([Path(gt, "old.md")], "t", repo=gt), False)]
     cases += [("tier gate: no env -> refused", ab_tier_gate(False, env={}, tier=40, backfill=40) is not None, True),
               ("tier gate: env + tier 40 -> ok", ab_tier_gate(False, env={"SPARK_GPU_BACKFILL": "1"},
                                                               tier=40, backfill=40), None),
