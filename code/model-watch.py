@@ -66,7 +66,8 @@ STATE = HOME / "maintenance/state/model_watch.json"
 REPORT = HOME / "maintenance/reports/model-watch.md"
 ORGS = ["Qwen", "meta-llama", "mistralai", "deepseek-ai", "openai", "google",
         "microsoft", "allenai", "nvidia", "moonshotai", "zai-org",
-        "thinkingmachines"]  # 2026-11-29: Inkling 2 Mini shipped 11-20 and the watch never saw it
+        "thinkingmachines",  # 2026-11-29: Inkling 2 Mini shipped 11-20 and the watch never saw it
+        "Amazon-FMR"]        # 2026-12-01: Amazon's Ergo (1.1T MoE) shipped under this org, unseen too
 sys.path.insert(0, str(HOME / "maintenance/bin"))
 import models  # noqa: E402  — the local-model registry (config/models.json)
 import gpu     # noqa: E402  — the GPU queue (config/gpu.json)
@@ -83,7 +84,67 @@ below, output EXACTLY two lines:
 VERDICT: PULL-CANDIDATE | WATCH | SKIP
 WHY: <one concrete sentence — size/fit, claimed strengths, what Spark job it would improve (news
 summarize/rank, filing navigation notes, log triage), or why it's irrelevant (too big, vision-only,
-base-not-instruct, dedup of existing)>"""
+base-not-instruct, dedup of existing)>
+The SIZE line is measured from the Hugging Face Hub by code, and code has already decided it fits:
+trust it. Never guess a parameter count from a name ("Flash", "Mini", a number that may be a date),
+and never call a name you don't recognise a typo or a hallucination: the release is newer than you."""
+
+# Size by numbers, not by name (2026-12-01, memo home-model-watch-fit-by-numbers: the local model called
+# GLM-5.3 a hallucination, Qwen3.8-Flash-Next "sub-4B" (it is 125B) and read a date as a parameter count).
+WEIGHT_EXT = (".safetensors", ".gguf", ".bin", ".pt", ".pth")
+Q4_BYTES_PER_PARAM = 0.56        # ~4.5 bits a weight: what a Q4_K_M build weighs
+_SHARD_RE = re.compile(r"-\d{5}-of-\d{5}(?=\.gguf$)")
+
+
+def hub_size(mid, fetch=None):
+    """{"hub_gb", "params_b", "q4_gb", "gguf_gb", "fit_gb"} for a Hub repo, from
+    /api/models/<id>?blobs=true. params: safetensors.total, else gguf.total. A repo with ERP-A tensors holds
+    packed low-bit weights, whose Hub count is unreliable (the memo saw Ergo at 598B for 1.1T real; on
+    12-02 the same API said 1,106B): it gets no 4-bit estimate and is judged by its own weights on disk.
+    gguf_gb: the smallest GGUF build (shards and a quant's folder summed). fit_gb: the smallest of q4_gb,
+    gguf_gb and the repo's own weights. Any of them may be None."""
+    d = (fetch or hf)(f"https://huggingface.co/api/models/{mid}?blobs=true")
+    weights = [(x.get("rfilename", ""), int(x.get("size") or 0)) for x in d.get("siblings") or []
+               if x.get("rfilename", "").lower().endswith(WEIGHT_EXT)]
+    hub = sum(b for _, b in weights) / 1e9 or None
+    groups = {}
+    for n, b in weights:
+        if n.lower().endswith(".gguf"):
+            k = os.path.dirname(n) or _SHARD_RE.sub("", n)
+            groups[k] = groups.get(k, 0) + b
+    gguf = min(groups.values()) / 1e9 if groups else None
+    st = d.get("safetensors") or {}
+    params = st.get("total") or (d.get("gguf") or {}).get("total")
+    packed = "ERP-A" in (st.get("parameters") or {})
+    q4 = params * Q4_BYTES_PER_PARAM / 1e9 if params and not packed else None
+    known = [v for v in (q4, gguf, hub) if v]
+    r = lambda v: round(v, 1) if v else None
+    return {"hub_gb": r(hub), "params_b": r(params / 1e9 if params else None), "q4_gb": r(q4),
+            "gguf_gb": r(gguf), "fit_gb": r(min(known)) if known else None}
+
+
+def size_facts(sz):
+    """One plain line for the report and the model: the numbers, then the code's fit verdict."""
+    if not sz:
+        return "size unknown (the Hub did not say)"
+    bits = []
+    if sz.get("params_b"):
+        bits.append(f"{sz['params_b']:,.0f}B params" if sz["params_b"] >= 10 else f"{sz['params_b']}B params")
+    if sz.get("hub_gb"):
+        bits.append(f"{sz['hub_gb']:,.0f} GB on the Hub")
+    if sz.get("gguf_gb"):
+        bits.append(f"smallest GGUF {sz['gguf_gb']:,.0f} GB")
+    fit = sz.get("fit_gb")
+    if fit is None:
+        return ", ".join(bits) + (": " if bits else "") + "fit unknown"
+    if fit > AB_MAX_GB:
+        return (", ".join(bits) + f"; {fit:,.0f} GB at the smallest, {fit / AB_MAX_GB:.1f}x the {AB_MAX_GB} GB "
+                "limit: too big")
+    return ", ".join(bits) + f"; fits ({fit:,.0f} GB at the smallest, limit {AB_MAX_GB} GB)"
+
+
+def too_big(sz):
+    return bool(sz and sz.get("fit_gb") and sz["fit_gb"] > AB_MAX_GB)
 
 
 def hf(url):
@@ -198,7 +259,11 @@ def run(days=8, dry=False):
     if dry:
         print(f"model-watch --dry: {len(checked)}/{len(ORGS)} orgs read, {len(fresh)} new{tail}")
         for f in fresh:
-            print(f"  would assess {f['id']} ({f['created']}, likes {f['likes']})")
+            try:
+                facts = size_facts(hub_size(f["id"]))
+            except Exception as e:
+                facts = f"size unknown ({type(e).__name__})"
+            print(f"  would assess {f['id']} ({f['created']}, likes {f['likes']}): {facts}")
         print("  (no local model, no state, no report, no push)")
         return 1 if not checked else 0
     STATE.parent.mkdir(exist_ok=True)
@@ -212,14 +277,25 @@ def run(days=8, dry=False):
     for f in sorted(fresh, key=lambda x: -x["likes"]):
         seen.add(f["id"])
         try:
-            v = ask_local(json.dumps(f))
+            sz = hub_size(f["id"])
         except Exception as e:
-            v = f"VERDICT: WATCH\nWHY: (local assess failed: {str(e)[:40]})"
-            errors.append({"model": f["id"], "error": f"assess: {type(e).__name__}: {e}"[:160]})
+            sz = None
+            errors.append({"model": f["id"], "error": f"size: {type(e).__name__}: {e}"[:160]})
+        facts = size_facts(sz)
+        f["size"] = sz
+        if too_big(sz):                      # the fit is code's call, never the model's
+            v = "VERDICT: SKIP\nWHY: too big for the box (measured from the Hub, decided by code)"
+        else:
+            try:
+                v = ask_local(json.dumps({**f, "size": facts}))
+            except Exception as e:
+                v = f"VERDICT: WATCH\nWHY: (local assess failed: {str(e)[:40]})"
+                errors.append({"model": f["id"], "error": f"assess: {type(e).__name__}: {e}"[:160]})
         f["assessment"] = v
         if "PULL-CANDIDATE" in v:
             notable += 1
-        lines.append(f"- **{f['id']}** ({f['created']}, ♥{f['likes']}) — {v.replace(chr(10), ' · ')}")
+        lines.append(f"- **{f['id']}** ({f['created']}, ♥{f['likes']}) — SIZE: {facts} — {v.replace(chr(10), ' · ')}")
+        time.sleep(0.3)
     _write_state(_state(seen, checked, errors, len(fresh), days, prev))
     stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     was_clean = _report_clean()
@@ -243,7 +319,9 @@ AB_SOURCE = "data-desk/facts_recent"
 AB_JOB = "model watch ab"
 AB_DISTRACT = 80                 # the bench's recipe (bench-parallel-2026-10-10.md, "Golden set")
 AB_CTX = 16384                   # the bench's best width: same answers as 262144, ~9% faster
-AB_PREDICT = 48                  # answer-only: a value, a unit, or NOT FOUND
+AB_PREDICT = 1024                # room to think, then the value. Was 48 until 2026-12-01: inkling-2-mini and
+                                 # any reasoning model (gpt-oss cannot turn thinking off) were cut off before
+                                 # the value. An answer-only model stops on its own, so its score is unchanged.
 OLLAMA_BIN = "ollama"
 NUM_RE = re.compile(r"\d[\d,]*\.?\d*")
 # The incumbent on the same items, 2026-10-10 (report: 11/11 answerable right, 5/5 NOT FOUND, 0
@@ -453,7 +531,9 @@ def _installed(tag, have):
 
 
 AB_BLOCKED = HOME / "maintenance/state/model_watch_ab_blocked.json"
-NEWER_OLLAMA = re.compile(r"requires a newer version of ollama", re.I)
+# 2026-12-02: "requires MLX support, but the MLX runtime is not available" (nemotron-3.5-super nvfp4, an Apple MLX build)
+# is the same kind of refusal: no retry until the ollama on this box changes.
+NEWER_OLLAMA = re.compile(r"requires a newer version of ollama|requires MLX support", re.I)
 
 
 def ollama_version():
@@ -477,7 +557,8 @@ def ab_note_blocked(tag, text, path=None, version=None):
         with open(path, "w") as f:
             json.dump({"tag": tag, "ollama": version if version is not None else ollama_version(),
                        "at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                       "why": "pull refused: the model requires a newer version of Ollama"}, f)
+                       "why": "pull refused: the model requires " + ("MLX support (an Apple build)" if "mlx" in (text or "").lower()
+                                                                     else "a newer version of Ollama")}, f)
         return True
     except OSError:
         return False
@@ -489,6 +570,29 @@ def ab_note_blocked(tag, text, path=None, version=None):
 # refused BEFORE the pull (the registry manifest's layer sizes) and, when the size is only known after it,
 # before the load. gpt-oss:120b (65 GB) is the largest model the box serves today.
 AB_MAX_GB = 90
+OLLAMA_BLOBS = "/usr/share/ollama/.ollama/models/blobs"
+
+
+def ab_partials(since, root=OLLAMA_BLOBS):
+    """[(name, bytes)] of `-partial` download files under the ollama store touched since `since` (2026-12-02,
+    memo sweep-spend-and-disk-blind-spots: the 11-29 pull that timed out left 119 GB no manifest pointed at,
+    so the `ollama rm` below could not reach it). The files are the ollama user's: this run cannot delete them;
+    ollama prunes them at its next start (unless OLLAMA_NOPRUNE) and sustainability.py counts them meanwhile."""
+    out = []
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return out
+    for n in sorted(names):
+        if "-partial" not in n:
+            continue
+        try:
+            st = os.lstat(os.path.join(root, n))
+        except OSError:
+            continue
+        if st.st_mtime >= since:
+            out.append((n, st.st_size))
+    return out
 REGISTRY = "https://registry.ollama.ai/v2"
 
 
@@ -774,6 +878,7 @@ def ab(tag, golden_path=None, dry=False, strict=False, tier_ok=False):
         _commit_new([md, js], f"model-watch ab: {tag}: too big for the box")
         return 0
     pulled, scored, timing, rc, too_big = False, [], {}, 0, False
+    t_pull = time.time()
     try:
         if not have:
             r = subprocess.run([OLLAMA_BIN, "pull", tag], capture_output=True, text=True, timeout=4 * 3600)
@@ -808,6 +913,14 @@ def ab(tag, golden_path=None, dry=False, strict=False, tier_ok=False):
             subprocess.run([OLLAMA_BIN, "stop", tag], capture_output=True, timeout=60)
         if pulled:
             subprocess.run([OLLAMA_BIN, "rm", tag], capture_output=True, timeout=300)
+        elif not have:                       # a pull that failed or timed out: say what it left behind
+            left = ab_partials(t_pull - 60)
+            if left:
+                gb = round(sum(b for _, b in left) / 1e9, 1)
+                plan["leftover_partial_gb"] = gb
+                print(f"model-watch ab: the pull left {len(left)} -partial file(s), {gb} GB, in the ollama store; "
+                      "they are the ollama user's, so ollama prunes them at its next start "
+                      "(sustainability.py counts them until then)", file=sys.stderr)
     after = ollama_list()
     diff = {"added": sorted(set(after) - set(before)), "removed": sorted(set(before) - set(after)),
             "id_changed": sorted(k for k in set(before) & set(after) if before[k] != after[k])}
@@ -1035,6 +1148,14 @@ def _ab_selftest():
                   ("refused: the probe agrees (too big = done)", agree(), True)]
         md_r.unlink()
         (rep_dir / "ab-qwen3.8-2026-10-13.json").unlink()
+        blobs = rep_dir / "blobs"
+        blobs.mkdir()
+        for n, b in (("sha256-q-partial", 7), ("sha256-q-partial-0", 1), ("sha256-full", 5)):
+            (blobs / n).write_bytes(b"x" * b)
+        os.utime(blobs / "sha256-q-partial-0", (1, 1))     # an old stub: not this pull's
+        cases += [("partials: a failed pull's -partial files since its start are listed, not full blobs or old ones",
+                   ab_partials(time.time() - 60, str(blobs)), [("sha256-q-partial", 7)]),
+                  ("partials: an unreadable store lists nothing", ab_partials(0, str(blobs / "none")), [])]
         cases += [("refused: removing it makes the tag pending again", ab_next(reg, rep_dir)[1], ["qwen3.8"]),
                   ("next: agrees with the probe (prefix case)", agree(), True)]
         ab_write("qwen3.8", {"golden": "g", "golden_items": 0}, [], {}, {}, {"unchanged": True},
@@ -1103,6 +1224,25 @@ def _selftest():
             f.unlink()
         os.rmdir(d)
     cases += _ab_selftest()
+    # size by numbers (2026-12-02): the ERP-A halving, a GGUF repo's smallest build, one over the limit
+    ergo = {"safetensors": {"parameters": {"ERP-A": 502_000_000_000, "BF16": 96_000_000_000},
+                            "total": 598_000_000_000},
+            "siblings": [{"rfilename": f"model-{i:05d}-of-00100.safetensors", "size": 6_260_000_000}
+                         for i in range(100)] + [{"rfilename": "README.md", "size": 9000}]}
+    gg = {"gguf": {"total": 8_190_000_000},
+          "siblings": [{"rfilename": "M-BF16.gguf", "size": 16_388_000_000},
+                       {"rfilename": "M-Q4_K_M.gguf", "size": 5_030_000_000},
+                       {"rfilename": "Q2_K/M-Q2_K-00001-of-00002.gguf", "size": 2_000_000_000},
+                       {"rfilename": "Q2_K/M-Q2_K-00002-of-00002.gguf", "size": 1_500_000_000}]}
+    se = hub_size("x/ergo", fetch=lambda u: ergo)
+    sg = hub_size("x/gg", fetch=lambda u: gg)
+    cases += [("size: a packed (ERP-A) repo gets no 4-bit estimate from its unreliable count",
+               (se["params_b"], se["q4_gb"], se["fit_gb"]), (598.0, None, 626.0)),
+              ("size: the Hub GB is the weight files only", se["hub_gb"], 626.0),
+              ("size: 626 GB is too big, by code", (too_big(se), "too big" in size_facts(se)), (True, True)),
+              ("size: a GGUF repo's smallest build sums its shards", sg["gguf_gb"], 3.5),
+              ("size: a small GGUF model fits", (too_big(sg), "fits" in size_facts(sg)), (False, True)),
+              ("size: no Hub answer is 'unknown', never a guess", size_facts(None), "size unknown (the Hub did not say)")]
     cases += [("argv: run", _args(["run"]), (8, False)),
               ("argv: run --days 30 --dry-run", _args(["run", "--days", "30", "--dry-run"]), (30, True)),
               ("argv: unknown flag is refused", _args(["run", "--selftest"]), None),
