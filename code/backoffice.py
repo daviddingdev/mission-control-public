@@ -807,6 +807,9 @@ def _handover_findings(f, handovers):
                      hb["project"], fix="human", key=ln["id"])
 
 
+PUBLIC_STALE_DAYS = 30   # an authored public README is re-read monthly (2026-12-03)
+
+
 def _public_state():
     """Freshness and safety of the public mirrors. A public repo that stops tracking the
     project is a dead resume entry; a public repo that starts leaking is much worse, so
@@ -819,14 +822,27 @@ def _public_state():
             d = os.path.join(root, spec["repo"])
             readme = os.path.join(d, "README.md")
             src = os.path.join(HOME, name)
-            since = ""
+            since, age_d = "", None
             if os.path.exists(readme) and os.path.isdir(os.path.join(src, ".git")):
-                stamp = dt_from(os.path.getmtime(readme))
+                # 2026-12-03 (memo repeat-public-stale-maintenance-mission-control-public, x5 since 09-25): measure
+                # from the AUTHORED README's last commit (maintenance/public/<repo>/README.md), not the built copy's
+                # mtime: the 11:45Z refresh rewrites the built file daily, so the finding closed on every refresh
+                # and reopened 25 commits later (3 days for Mission Control) while the words never changed.
+                authored = os.path.join("public", spec["repo"], "README.md")
+                iso = sh(["git", "-C", MC, "log", "-1", "--format=%cI", "--", authored]).strip()
+                stamp = iso or dt_from(os.path.getmtime(readme))
                 since = sh(["git", "-C", src, "log", f"--since={stamp}", "--oneline"])
+                try:
+                    t0 = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+                    t0 = t0 if t0.tzinfo else t0.replace(tzinfo=timezone.utc)
+                    age_d = (datetime.now(timezone.utc) - t0).total_seconds() / 86400
+                except (ValueError, TypeError):
+                    age_d = None
             out["repos"].append({
                 "project": name, "repo": spec["repo"], "publish": bool(spec.get("publish")),
                 "built": os.path.exists(readme),
-                "commits_since_readme": len(since.splitlines()) if since else 0})
+                "commits_since_readme": len(since.splitlines()) if since else 0,
+                "readme_age_d": round(age_d, 1) if age_d is not None else None})
         r = subprocess.run([sys.executable, os.path.join(MC, "bin/publish.py"), "scan"],
                            capture_output=True, text=True, timeout=120)
         if r.returncode != 0:
@@ -3359,11 +3375,13 @@ def audit(c=None):
             _finding(f, "public-missing", "med", f"{r['project']} has no public counterpart built",
                      f"config/public_repos.json declares {r['repo']} but nothing is rendered",
                      r["project"])
-        elif r["commits_since_readme"] >= 25:
+        elif r["commits_since_readme"] >= 25 and (r.get("readme_age_d") is None or r["readme_age_d"] >= PUBLIC_STALE_DAYS):
+            # a monthly judgement, not a commit counter: an authored overview re-read every PUBLIC_STALE_DAYS
             _finding(f, "public-stale", "low",
                      f"{r['repo']} is {r['commits_since_readme']} commits behind the project",
-                     "the public overview describes work that has moved on — refresh the "
-                     "authored README (it is written, not mirrored, so this is a judgement call)",
+                     f"the authored README (maintenance/public/{r['repo']}/README.md) is "
+                     f"{r.get('readme_age_d') or '?'} days old and the project moved on — re-read and refresh "
+                     "it (it is written, not mirrored, so this is a judgement call; the 11:45Z refresh publishes it)",
                      r["project"], key=r["repo"])
 
     # 12. backup coverage (PROJECT_STANDARDS §5.6). Driven by config/backups.json so this

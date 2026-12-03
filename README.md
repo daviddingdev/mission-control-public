@@ -87,6 +87,32 @@ agent session that has run.
 
 **3 — The janitor.** A daily pass, costing no API tokens, that keeps 1 and 2 true.
 
+## One owner per project
+
+The box grew past the point where jobs could be managed one at a time. Every project now
+has a single **lead agent** that owns everything automated inside it: its scheduled jobs,
+its datasets, its inbox of memos, its docs. A back-office rule walks every job, dataset and
+GPU label to exactly one lead and files a finding for anything that reaches none.
+
+- **They run every night, one after another.** Each lead gets a code-built packet first
+  (its failed checks, its memos, its open work), and only then a model session for the
+  judgment the packet cannot make. All of them share one queued session slot and one
+  weekly usage limit, so the queue, not the clock, decides who goes next.
+- **They decide almost everything.** Only three kinds of question reach the owner: money,
+  something only he can do (a sign-in, his presence), and a major change to how the box is
+  built. Everything else a lead decides and records with the exact way to undo it. Each
+  lead also plans its own week as a handful of work items, built in small slices.
+- **Two leads also look across the box.** One keeps the data plane (what every project
+  reads, from where, and what it lacks); the other keeps the control plane: memos picked
+  up, the GPU divided by priority and kept busy, the docs true. Each writes every other
+  lead a short daily brief in code, and reviews the box once a week.
+- **The owner reads one page.** Instead of phone pushes, a status document rebuilt every
+  hour in code (box health, failed jobs, sign-ins about to expire, what waits on him) is
+  what his phone assistant reads. Pushes are kept for a box that is down.
+- **How he works is written down.** Repeatable habits (how a file should look, how his
+  writing should sound, how a screen should work on a phone) live as skills with one owner
+  each, re-checked weekly against what he actually said in recent sessions.
+
 ## The GPU scheduler
 
 The local model server serialises requests, but behind a FIFO queue — which is the wrong
@@ -264,15 +290,17 @@ Three different things get three different treatments, which is the whole design
 | **Code** | re-copied verbatim and republished daily, automatically | it is mechanical, and the scanner is a real gate |
 | **A file that starts leaking** | **quarantined** — pulled from the public repo, never published, raises a high-severity finding | private content can arrive in an already-published file long after anyone thought about publishing it. The daily scan is the tripwire, not the initial review |
 | **New publishable code** | *proposed*, never auto-added | passing the scanner means a file carries no known secret. It does not mean the file is worth showing, and that is not a robot's call |
-| **Prose** | never auto-written; flagged as stale once the project has moved far enough ahead | an authored description is the thing that cannot leak what it never contained |
+| **Prose** | never auto-written; flagged as stale once the overview is a month old and the project has moved on | an authored description is the thing that cannot leak what it never contained |
 
 Verified the way everything else here is: a real secret was planted in a published file
 and the pipeline pulled it rather than pushing it.
 
 ## Stack
 
-Python standard library only — no dependencies to rot — over cron, systemd, a local
-model server, and git. The dashboard is a single-file HTTP server plus one HTML page,
-mobile-first because it is mostly read from a phone. Roughly 4,000 lines.
+Python standard library only at runtime — no dependencies to rot — over cron, systemd, a
+local model server, and git (a headless browser is used only by the layout tests). The
+dashboard is a single-file HTTP server plus plain HTML pages, mobile-first because it is
+mostly read from a phone. Roughly 100,000 lines, almost all of it the janitor's rules and
+their self-tests.
 
 _Last updated December 2026._
