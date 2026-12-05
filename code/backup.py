@@ -575,6 +575,14 @@ def unsafe_member(m):
     return None
 
 
+def kept_link(m):
+    """An absolute symlink into ~/maintenance (the global skills: ~/.claude/skills/<name> ->
+    ~/maintenance/skills/<name>, HOME.md rule 12, 2026-11-29). Its target is in maintenance's own
+    archive and git, so the drill never extracts it and never fails on it: restore = re-link."""
+    return bool(m.issym() and m.linkname and os.path.isabs(m.linkname)
+                and os.path.normpath(m.linkname).startswith(MC + os.sep))
+
+
 def _secret_member(rel, allowed):
     """A member that may hold a live credential: never written to disk by the drill."""
     return bool(SECRETISH.search(rel)) or any(fnmatch.fnmatch(rel, a) or rel == a
@@ -689,8 +697,11 @@ def drill_one(name, spec, dry=False, seen=None):
         ch["uncompressed_bytes"] = sum(m.size for m in members if m.isfile())
 
         refused = [(m.name, why) for m in members for why in [unsafe_member(m)] if why]
-        ch["refused_members"] = len(refused)
-        for n, why in refused[:5]:
+        links = {m.name for m in members if kept_link(m)}
+        ch["refused_members"] = len(refused) - len(links)
+        if links:
+            ch["links_not_restored"] = len(links)
+        for n, why in [r for r in refused if r[0] not in links][:5]:
             fails.append(f"refused member {n[:80]!r}: {why}")
         bad_names = {n for n, _w in refused}
 
@@ -1204,6 +1215,14 @@ def _selftest_drill(tmp):
     ok_lk.type, ok_lk.linkname = tarfile.SYMTYPE, "b.txt"
     chk(unsafe_member(lk) and unsafe_member(ab) and unsafe_member(ok_lk) is None,
         "drill: escaping link / absolute refused, inner ok")
+    sk = tarfile.TarInfo("skills/writing")
+    sk.type, sk.linkname = tarfile.SYMTYPE, os.path.join(MC, "skills", "writing")
+    et = tarfile.TarInfo("skills/evil")
+    et.type, et.linkname = tarfile.SYMTYPE, "/etc/passwd"
+    ev = tarfile.TarInfo("skills/sneaky")
+    ev.type, ev.linkname = tarfile.SYMTYPE, MC + "-evil/x"
+    chk(kept_link(sk) and unsafe_member(sk) and not kept_link(et) and not kept_link(ev)
+        and not kept_link(ok_lk), "drill: a skill link into ~/maintenance is kept, never extracted; /etc and look-alikes are not")
 
     d = dest_dir("drillok")                         # three bigger, older archives: a size drop
     for i in range(3):
