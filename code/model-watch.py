@@ -533,7 +533,9 @@ def _installed(tag, have):
 AB_BLOCKED = HOME / "maintenance/state/model_watch_ab_blocked.json"
 # 2026-12-02: "requires MLX support, but the MLX runtime is not available" (nemotron-3.5-super nvfp4, an Apple MLX build)
 # is the same kind of refusal: no retry until the ollama on this box changes.
-NEWER_OLLAMA = re.compile(r"requires a newer version of ollama|requires MLX support", re.I)
+# 2026-12-06: "model requires ollama version v0.40.21 or newer (current version is v0.40.19)" (qwen4:35b-a3b): the
+# third wording; unmatched, the A/B retried the pull every day for nothing (COO review W49).
+NEWER_OLLAMA = re.compile(r"requires a newer version of ollama|requires ollama version \S+ or newer|requires MLX support", re.I)
 
 
 def ollama_version():
@@ -1119,6 +1121,11 @@ def _ab_selftest():
                {"tag": None, "golden": None, "dry": True, "strict": False, "tier_ok": False}),
               ("argv: ab --next with a tag is refused", _ab_args(["ab", "--next", "m"]), None),
               ("argv: ab m --next is refused", _ab_args(["ab", "m", "--next"]), None)]
+    # the pull refusals that mean "no retry until ollama changes" (all three wordings ollama has used)
+    cases += [("refusal: 'requires a newer version of Ollama'", bool(NEWER_OLLAMA.search("Error: pull model manifest: 412: this model requires a newer version of Ollama")), True),
+              ("refusal: 'requires ollama version v0.40.21 or newer'", bool(NEWER_OLLAMA.search("Error: model requires ollama version v0.40.21 or newer (current version is v0.40.19)")), True),
+              ("refusal: 'requires MLX support'", bool(NEWER_OLLAMA.search("Error: model requires MLX support, but the MLX runtime is not available")), True),
+              ("refusal: a network error is not one", bool(NEWER_OLLAMA.search("Error: pull model manifest: connection reset by peer")), False)]
     # ab --next: models.json `challengers` -> the first with no report; pinned to backfill_probe's copy
     import backfill_probe                     # side-effect free: no registry, no GPU (its selftest pins it)
     d_n = tempfile.mkdtemp()
