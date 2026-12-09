@@ -1784,7 +1784,20 @@ def _ver(v):
     return tuple(int(x) for x in m.groups()) if m else None
 
 
-def _cli_stale(rows, now_ts=None, days=14, patches=5, pin_days=10):
+def _cli_policy_ok(path=None):
+    """config/cli_versions_policy.json as a predicate on a version tuple: at or above `floor` and
+    outside every `bad` range. None when the file is missing or unreadable (then nothing is filtered)."""
+    try:
+        with open(path or os.path.join(MC, "config", "cli_versions_policy.json")) as fh:
+            pol = json.load(fh)
+        floor = _ver(pol.get("floor")) or (0, 0, 0)
+        bad = [(_ver(lo), _ver(hi)) for lo, hi in pol.get("bad") or () if _ver(lo) and _ver(hi)]
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+    return lambda v: v >= floor and not any(lo <= v <= hi for lo, hi in bad)
+
+
+def _cli_stale(rows, now_ts=None, days=14, patches=5, pin_days=10, ok=None):
     """Rule cli-stale's core, pure (memo wa-cli-currency ask 3). `rows` are state/claude_sessions.jsonl
     records ({time, headless, cli_version}). Compares the newest headless cli_version seen in the last
     `days` with the newest interactive one in the same window. -> None when headless keeps up, else
@@ -1795,7 +1808,9 @@ def _cli_stale(rows, now_ts=None, days=14, patches=5, pin_days=10):
     policy --run, 2026-10-24) the pin moves on its own, a week behind David's builds at most (3 days staged,
     then the Friday frontier-scan canary, then the 11:10 promote), so a gap inside that cycle is the design
     and the finding means the policy has stalled. `pin_d` is the days since the first headless session on
-    the pinned version."""
+    the pinned version. `ok` (2026-12-09): a predicate from _cli_policy_ok(); an interactive version it
+    refuses (below the floor, or a known-bad build) is not one the pin could move to, so it does not count
+    (12-09: 2.1.335 was marked bad and the floor is 2.1.336, yet the rule called the pin stalled)."""
     now_ts = time.time() if now_ts is None else now_ts
     first, first_h, head, inter = {}, {}, None, None
     for r in rows or ():
@@ -1809,7 +1824,7 @@ def _cli_stale(rows, now_ts=None, days=14, patches=5, pin_days=10):
             continue
         if r.get("headless") is True:
             head = max(head or v, v)
-        elif r.get("headless") is False:
+        elif r.get("headless") is False and (ok is None or ok(v)):
             inter = max(inter or v, v)
     if not head or not inter or head >= inter:
         return None
@@ -1888,8 +1903,8 @@ def _spawn_unwrapped_finding(f, rows, now_ts=None, days=2):
     return o
 
 
-def _cli_stale_finding(f, rows, now_ts=None):
-    r = _cli_stale(rows, now_ts)
+def _cli_stale_finding(f, rows, now_ts=None, ok=False):
+    r = _cli_stale(rows, now_ts, ok=_cli_policy_ok() if ok is False else ok)
     if r:
         _finding(f, "cli-stale", "low",
                  f"headless Claude runs an older CLI than David's sessions ({r['headless']} vs {r['interactive']})",
@@ -7205,9 +7220,21 @@ def selftest():
           and _cli_stale(cs("2.1.280", "x"), T0) is None
           and (_cli_stale([{"time": T0 - 20 * D, "headless": True, "cli_version": "2.1.299"}]
                           + cs("2.1.299", "2.2.0"), T0) or {}).get("behind") == 5)
+    _pol = os.path.join(tempfile.mkdtemp(prefix="bo-clipol-"), "p.json")
+    with open(_pol, "w") as fh:
+        json.dump({"floor": "2.1.287", "bad": [["2.1.290", "2.1.291"]]}, fh)
+    _ok = _cli_policy_ok(_pol)
+    check("cli-stale: an interactive build below the policy floor, or a bad one, is not counted (the pin cannot move to it)",
+          _cli_stale([{"time": T0 - 20 * D, "headless": True, "cli_version": "2.1.280"}] + cs("2.1.280", "2.1.286"),
+                     T0, ok=_ok) is None
+          and _cli_stale([{"time": T0 - 20 * D, "headless": True, "cli_version": "2.1.280"}] + cs("2.1.280", "2.1.291"),
+                         T0, ok=_ok) is None
+          and bool(_cli_stale([{"time": T0 - 20 * D, "headless": True, "cli_version": "2.1.280"}]
+                              + cs("2.1.280", "2.1.292"), T0, ok=_ok))
+          and _cli_policy_ok("/nonexistent/p.json") is None)
     fc = []
     _cli_stale_finding(fc, [{"time": T0 - 20 * D, "headless": True, "cli_version": "2.1.280"}]
-                       + cs("2.1.280", "2.1.286"), T0)
+                       + cs("2.1.280", "2.1.286"), T0, ok=None)
     check("cli-stale: one low finding keyed cli-stale, quiet (never pushed), detail names cli-update.py status and the stalled policy",
           len(fc) == 1 and fc[0]["sev"] == "low" and fc[0]["key"] == "cli-stale:maintenance:cli-stale"
           and "cli-update.py status" in fc[0]["detail"] and "stalled" in fc[0]["detail"]
