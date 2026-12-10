@@ -2407,6 +2407,20 @@ def _restore_unproven_finding(f, rows, now_ts=None, days=30, sources=None):
     its temp dir, and an hbs archive is ~700 MB to extract and sample, past a 5-minute bound); the detail
     names the exact command for the source drilled least recently (`sources`: config/backups.json's)."""
     now_ts = now_ts or time.time()
+    # 2026-12-10 (the drill is on cron now, first Saturday): a source whose NEWEST drill row is red is its own
+    # finding the next morning, even when other sources keep the box green; before, a red drill waited 30 days.
+    newest = {}
+    for r in rows or ():
+        t = _iso_ts(r.get("ts")) if isinstance(r, dict) else None
+        if t and r.get("source") and r.get("ok") is not None and t >= newest.get(r["source"], (0, None))[0]:
+            newest[r["source"]] = (t, r.get("ok"))
+    red = sorted(n for n, (t, ok) in newest.items() if ok is False and now_ts - t <= days * 86400)
+    if red:
+        _finding(f, "restore-unproven", "med", "restore drill failed for " + ", ".join(red),
+                 "The newest `backup.py drill` row for " + ", ".join(red) + " is red (state/restore_drills.jsonl; "
+                 "the reason is in its `checks` and in reports/restore-drill-<month>.md). Re-run one with "
+                 f"`python3 ~/maintenance/bin/backup.py drill {red[0]}` once the cause is fixed.",
+                 project="maintenance", key="drill-red")
     green = [t for t in (_iso_ts(r.get("ts")) for r in rows or () if r.get("ok") is True) if t]
     if green and now_ts - max(green) <= days * 86400:
         return
@@ -7772,6 +7786,15 @@ def selftest():
         _restore_unproven_finding(fru, _dr, N, sources=_srcs)
         check("restore-unproven: the pass does not drill; the finding names `backup.py drill hbs` as the exact command",
               len(fru) == 1 and "`python3 ~/maintenance/bin/backup.py drill hbs`" in fru[0]["detail"], fru)
+        fru = []
+        _restore_unproven_finding(fru, [{"ts": "2026-10-04T00:00:00Z", "source": "hbs", "ok": True},
+                                        {"ts": "2026-10-04T00:00:00Z", "source": "memos", "ok": False},
+                                        {"ts": "2026-10-03T00:00:00Z", "source": "poker", "ok": False},
+                                        {"ts": "2026-10-04T00:00:00Z", "source": "poker", "ok": True}], N)
+        check("restore-unproven: a source whose newest drill is red is a finding even while the box is green "
+              "(a red row followed by a green one is not)",
+              [(x["key"], x["title"]) for x in fru] == [("restore-unproven:maintenance:drill-red",
+                                                          "restore drill failed for memos")], fru)
         # rule 45: backup-stray — the top two levels against the declared writers; older than the baseline is allowed
         br = f"{t7}/backups"
         for d_ in ("poker", "stocks", "manifest/2026-10-05", "incident/2026-10-05T01", "crontab", "family-vault/x"):

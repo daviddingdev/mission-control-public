@@ -1031,9 +1031,10 @@ Renew before then: Mission Control › Sessions › New sessions → Start re-au
   fi
 fi
 
-# Usage window (memo 2026-10-03 wa-usage-window, asks 3 and 5): limit hits from every transcript into
-# state/window.jsonl at most hourly (the scan state file's mtime is the clock), then one observe row:
-# what a window gate would do beside what claudeq's minute proxy does. Read-only on claudeq, never
-# fails this run.
+# Usage window (memo 2026-10-03 wa-usage-window, ask 3): limit hits from every transcript into
+# state/window.jsonl at most hourly (the scan state file's mtime is the clock). Never fails this run.
+# RETIRED 2026-12-10 (maintenance_lead, work memo subtract-unread): the observe row beside it
+# (bin/window_observe.py, what a 5-hour window gate would do next to claudeq's minute proxy). The
+# proxy and the 5-hour window are gone since 2026-11-01 and nothing read state/window_observe.jsonl
+# in 30 days. Restart: put back `timeout 60 python3 bin/window_observe.py observe >/dev/null 2>&1 || true`.
 [ -n "$(find state/window_limits_state.json -mmin -60 2>/dev/null)" ] || timeout 120 python3 bin/window_limits.py scan >/dev/null 2>&1 || true
-timeout 60 python3 bin/window_observe.py observe >/dev/null 2>&1 || true
