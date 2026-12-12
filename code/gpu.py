@@ -130,6 +130,15 @@ def _caller_path():
             yield os.path.abspath(p)
 
 
+def _default_job():
+    """The job label when a caller names none: the running script's file name. A heredoc
+    (`python3 - <<EOF`), `python3 -c` or a bare interpreter has no script, so argv[0] is "-",
+    "-c" or "": those are "adhoc", one name a gpu_jobs.json can declare (2026-12-12: one ad-hoc
+    qwen call in a terminal on 12-06 reached the COO's brief as an unclassified label "-")."""
+    b = os.path.basename((sys.argv or [""])[0] or "")
+    return b if b not in ("", "-", "-c") else "adhoc"
+
+
 def project(explicit=None):
     """Which project is asking. Derived from the running script's path so a new job is
     classified correctly without anyone remembering to declare it."""
@@ -521,7 +530,7 @@ def slot(job=None, model=None, proj=None, timeout=None):
     try:
         _ensure()
         me = {"id": uuid.uuid4().hex[:12], "pid": os.getpid(), "since": t0,
-              "project": proj or project() or "?", "job": job or os.path.basename(sys.argv[0]),
+              "project": proj or project() or "?", "job": job or _default_job(),
               "model": model}
         me["tier"] = tier(me["project"], me["job"])
         if me["tier"] == backfill_tier() and (_backfill_env() or declared_backfill(me["project"], me["job"])):
@@ -617,7 +626,7 @@ def record_usage(job=None, model=None, prompt_tokens=0, output_tokens=0, seconds
         with open(os.path.abspath(USAGE), "a") as f:
             f.write(json.dumps({
                 "at": int(time.time()), "project": proj or project() or "?",
-                "job": job or os.path.basename(sys.argv[0]), "model": model,
+                "job": job or _default_job(), "model": model,
                 "in": int(prompt_tokens or 0), "out": int(output_tokens or 0),
                 "secs": round(seconds, 1) if seconds else None,
                 **({"hold_s": round(hold_s, 1)} if hold_s is not None else {}),
@@ -845,6 +854,13 @@ def _selftest():
         bad += not ok
         print(f"  {'ok ' if ok else 'FAIL'} {name:<42} -> {got}")
     class_cases = _selftest_classes(c, now)
+    argv0 = sys.argv[0] if sys.argv else None
+    for a0, want in (("-", "adhoc"), ("-c", "adhoc"), ("", "adhoc"), ("/x/bin/sentinel.py", "sentinel.py")):
+        if sys.argv:
+            sys.argv[0] = a0
+        class_cases.append((f"default job for argv0 {a0!r}", _default_job(), want))
+    if sys.argv:
+        sys.argv[0] = argv0
     for name, got, want in class_cases:
         ok = got == want
         bad += not ok
