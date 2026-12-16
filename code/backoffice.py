@@ -4070,8 +4070,11 @@ def audit(c=None):
                          f"`node dashboard/{_t}` does not pass. The tab renders from the live "
                          f"payload, so this is a panel that is blank or wrong on the dashboard "
                          f"right now, not a style complaint: "
+                         # a PASS line that merely prints "Error" in its evidence is not the cause:
+                         # on 12-15 one pushed the real FAIL line out of the 300 characters kept
                          + " | ".join(l for l in _out.splitlines()
-                                      if "FAIL" in l or "THREW" in l or "Error" in l)[-300:],
+                                      if not l.lstrip().startswith("PASS")
+                                      and ("FAIL" in l or "THREW" in l or "Error" in l))[-300:],
                          project="maintenance")
         if _unrun:
             _finding(f, "guardrail-inert", "med",
@@ -5082,8 +5085,9 @@ def fix(open_findings, dry=False):
     reg_path = os.path.join(MC, "CRON_REGISTRY.md")
     names_path = os.path.join(CONFIG, "job_names.json")
     crew_path = os.path.join(CONFIG, "crew.json")
-    rel = {pcfg_path: "config/projects.json", reg_path: "CRON_REGISTRY.md",
-           names_path: "config/job_names.json", crew_path: "config/crew.json"}
+    exp_path = os.path.join(MC, "experiments.md")      # the ladder move (experiment-landed) is committed too:
+    rel = {pcfg_path: "config/projects.json", reg_path: "CRON_REGISTRY.md",   # 12-14's sat uncommitted 2 days
+           names_path: "config/job_names.json", crew_path: "config/crew.json", exp_path: "experiments.md"}
     # whatever another session already had open stays theirs to commit
     theirs = dirty_before(set(rel.values()))
 
@@ -5115,7 +5119,9 @@ def fix(open_findings, dry=False):
                     done.append((f, f"cleared pending_line on {m.group(1)} in crew.json"))
 
         elif f["kind"] == "experiment-landed":
-            if not dry and _adopt_experiment(f["title"]):
+            if "experiments.md" in theirs:
+                pass
+            elif not dry and _adopt_experiment(f["title"]):
                 done.append((f, f"moved a shipped technique to Adopted in experiments.md"))
             elif dry:
                 done.append((f, "would move a shipped technique to Adopted"))
@@ -5175,7 +5181,7 @@ def fix(open_findings, dry=False):
         for f, _ in done:
             store[f["id"]] = f
         save(FINDINGS, store)
-        _commit([rel[p] for p in (pcfg_path, reg_path, names_path, crew_path)],
+        _commit([rel[p] for p in (pcfg_path, reg_path, names_path, crew_path, exp_path)],
                 "Back office: " + "; ".join(w for _, w in done)[:180], skip=theirs)
         if theirs:
             print("  left uncommitted (another session has them open): " + ", ".join(sorted(theirs)))
