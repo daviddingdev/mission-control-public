@@ -3998,6 +3998,62 @@ def _log_decision_peer(path, body, r):
     except Exception:
         pass
 
+# Route use (2026-12-17, memo maintenance_lead-work-route-use-counter): which pages and feeds get
+# opened, so the subtract dive (David 2026-10-05: "one place to write, one to read") can prove a tab
+# or feed goes unused. COUNTS ONLY: the path before any '?', the UTC day and whether a person's
+# browser asked ("page": a Mozilla UA that is not headless) or a tool did ("other": dashguard,
+# shimdom, curl, the playwright tests). No query string, no client address, no header value, no
+# body is kept. Flushed to state/route_hits.json at most once a minute, 35 days kept. A test copy
+# (MC_TEST) never writes the live file; MC_ROUTE_HITS points it at a temp file.
+ROUTE_HITS = os.environ.get("MC_ROUTE_HITS") or f"{HOME}/maintenance/state/route_hits.json"
+ROUTE_KEEP_D = 35
+ROUTE_MAX_PER_DAY = 400          # distinct paths a day; anything past it counts as "(other)"
+_RH = {"days": None, "dirty": False, "flushed": 0.0}
+_RH_LOCK = threading.Lock()
+_RH_SEG = re.compile(r"^/[A-Za-z0-9._~/-]{0,120}$")
+
+
+def _route_key(path):
+    p = (path or "").split("?", 1)[0].split("#", 1)[0]
+    return p if _RH_SEG.match(p) else "(odd)"
+
+
+def _route_hit(path, ua, now=None, flush_every=60):
+    if _RH.get("off"):
+        return                                       # the selftest's own in-process server
+    now = time.time() if now is None else now
+    who = "page" if (ua or "").startswith("Mozilla/") and "Headless" not in (ua or "") else "other"
+    day = time.strftime("%Y-%m-%d", time.gmtime(now))
+    key = _route_key(path)
+    with _RH_LOCK:
+        if _RH["days"] is None:
+            got = _load_json(ROUTE_HITS, {})
+            _RH["days"] = got.get("days", {}) if isinstance(got, dict) else {}
+        d = _RH["days"].setdefault(day, {})
+        if key not in d and len(d) >= ROUTE_MAX_PER_DAY:
+            key = "(other)"
+        c = d.setdefault(key, {"page": 0, "other": 0})
+        c[who] = c.get(who, 0) + 1
+        _RH["dirty"] = True
+        if now - _RH["flushed"] < flush_every:
+            return
+        if TEST and not os.environ.get("MC_ROUTE_HITS"):
+            return                                   # a test copy never writes live state
+        cut = time.strftime("%Y-%m-%d", time.gmtime(now - ROUTE_KEEP_D * 86400))
+        for k in [k for k in _RH["days"] if k < cut]:
+            del _RH["days"][k]
+        out = {"_what": "GET counts per route per UTC day (counts only; server.py _route_hit)",
+               "updated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)), "days": _RH["days"]}
+        tmp = f"{ROUTE_HITS}.tmp"
+        try:
+            with open(tmp, "w") as f:
+                json.dump(out, f, separators=(",", ":"), sort_keys=True)
+            os.replace(tmp, ROUTE_HITS)
+            _RH["flushed"], _RH["dirty"] = now, False
+        except OSError as x:
+            print(f"[dashboard] route_hits flush: {x}", flush=True)
+
+
 class H(BaseHTTPRequestHandler):
     # HTTP/1.1: the page's six requests share connections instead of opening one each (every
     # response already carries Content-Length). An idle kept-alive socket is closed after
@@ -4108,6 +4164,10 @@ class H(BaseHTTPRequestHandler):
         if bad:
             self._send(bad[0], bad[1].encode(), "text/plain")
             return
+        try:
+            _route_hit(self.path, self.headers.get("User-Agent"))
+        except Exception as x:                    # a counter never costs a page
+            print(f"[dashboard] route_hit: {type(x).__name__}: {x}", flush=True)
         try:
             self._get()
         except Exception as x:
@@ -4502,6 +4562,39 @@ def selftest():
         print(("PASS " if cond else "FAIL ") + what)
         if not cond:
             fails.append(what)
+
+    # route use (2026-12-17): counts only — no query, no address, no header value; flush paced
+    global ROUTE_HITS
+    _rh_saved = (ROUTE_HITS, dict(_RH))
+    with tempfile.TemporaryDirectory() as _td:
+        ROUTE_HITS = os.path.join(_td, "route_hits.json")
+        _RH.update({"days": {}, "dirty": False, "flushed": 0.0})
+        os.environ["MC_ROUTE_HITS"] = ROUTE_HITS
+        try:
+            _t0 = 1797500000.0
+            _route_hit("/api/work?lead=hbs&secret=abc", "Mozilla/5.0 (iPhone)", now=_t0)
+            _route_hit("/api/work?lead=x", "dashguard", now=_t0 + 5)
+            _route_hit("/next/%2e%2e?q=1", "curl/8", now=_t0 + 6)
+            _route_hit("/", "Mozilla/5.0 HeadlessChrome/131", now=_t0 + 7)
+            _raw = open(ROUTE_HITS).read()
+            _day = json.loads(_raw)["days"][time.strftime("%Y-%m-%d", time.gmtime(_t0))]
+            ok(_day == {"/api/work": {"page": 1, "other": 0}}, f"route hits: first hit flushed, path only {_day}")
+            ok("secret" not in _raw and "lead=" not in _raw and "iPhone" not in _raw and "127.0.0.1" not in _raw,
+               "route hits: no query string, header value or address is stored")
+            _route_hit("/api/x", "curl/8", now=_t0 + 61)
+            _day = json.loads(open(ROUTE_HITS).read())["days"][time.strftime("%Y-%m-%d", time.gmtime(_t0))]
+            ok(_day.get("/api/work") == {"page": 1, "other": 1} and _day.get("/") == {"page": 0, "other": 1}
+               and "(odd)" in _day and _day.get("/api/x", {}).get("other") == 1,
+               f"route hits: a minute later the paced hits land; headless and tools count as other {_day}")
+            _route_hit("/api/old", "curl/8", now=_t0 + 40 * 86400)
+            _days = json.loads(open(ROUTE_HITS).read())["days"]
+            ok(len(_days) == 1, f"route hits: days older than {ROUTE_KEEP_D} are dropped {sorted(_days)}")
+        finally:
+            os.environ.pop("MC_ROUTE_HITS", None)
+            ROUTE_HITS = _rh_saved[0]
+            _RH.clear()
+            _RH.update(_rh_saved[1])
+            _RH["off"] = True        # the requests below are this test's, never a person's: no live write
 
     # 0. the answer-peer verdict (observe only, 2026-10-19): only the owner's other nodes count
     _own = ("owner@example.test", {TNP})

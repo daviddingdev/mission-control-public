@@ -4208,13 +4208,14 @@ def audit(c=None):
     # 23c. the dashboard's own builders (memo maintenance_lead-work-selftests-green-and-daily, 2026-10-08):
     #      three selftests nothing ran sat red for days (a stale kind, a payload over budget, a row lost
     #      before noon). One finding names each that fails.
-    _dash_bad = []
+    _dash_bad, _dash_near = [], []
     for _t in ("tt_fleet", "tt_flow", "tt_system"):
         try:
             _r = subprocess.run([sys.executable, "-B", os.path.join(MC, "dashboard", f"{_t}.py"), "selftest"],
                                 capture_output=True, text=True, timeout=240, cwd=MC)
             _o = (_r.stdout or "") + (_r.stderr or "")
             _fl = [l for l in _o.splitlines() if l.startswith("FAIL")]
+            _dash_near += [f"{_t}: {l[5:]}" for l in _o.splitlines() if l.startswith("NEAR ")]
             if _r.returncode != 0 or _fl:
                 _dash_bad.append(f"{_t} (exit {_r.returncode}): " + (" | ".join(_fl)[-200:] or _o.strip()[-200:]))
         except Exception as e:
@@ -4225,6 +4226,14 @@ def audit(c=None):
                  "run `python3 -B ~/maintenance/dashboard/<name>.py selftest`; a stale fixture is fixed in the fixture, "
                  "a regression in the code, a test that reads the live clock gets a pinned input. Failing: "
                  + " ; ".join(_dash_bad))
+    # 23c'. a budget the box is about to outgrow (2026-12-17, memo maintenance_lead-work-dashboard-selftests-steady):
+    #       said early and low, so the next look raises it with a measurement instead of reopening guardrail-inert
+    if _dash_near:
+        _finding(f, "dash-budget-near", "low",
+                 "a dashboard size budget is near its cap — it fails within weeks as the box grows",
+                 "measure the payload's parts and raise the budget in the selftest with the reason (the comment above "
+                 "it keeps the history), or trim the part that grew. Near: " + " ; ".join(_dash_near)[:400],
+                 project="maintenance")
 
     # 24. mdreader-drift (2026-09-27): the box's one markdown reader lives in shared/mdreader and every dashboard
     #     serves a COPY of its dist/. A copy left behind by a rebuild reads documents the old way on that
