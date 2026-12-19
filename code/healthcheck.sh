@@ -706,6 +706,8 @@ chk 8001 ClientCoApp                # the clientco app, its front door since 10-
 # :8090 is the App Store build (pokerapp.service) and :8443 its own HTTPS origin — always-on, how
 # David opens that build on his phone (memo from poker-appstore, 2026-10-02). Same IP binding.
 chk 8090 PokerAppStore <host-ip>
+# :8094 is the casino trainer preview (casino-trainer-app.service, ~/casino-trainer, static only; 2026-12-18)
+chk 8094 CasinoTrainer <host-ip>
 chkts 8443 PokerAppStoreHTTPS
 chk 8787 StocksDash
 chk 8900 MissionControl

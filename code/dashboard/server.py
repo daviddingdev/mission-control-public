@@ -1082,6 +1082,7 @@ KNOWN_PORTS = {
     53: ("DNS", "system"), 11434: ("ollama — local AI models", "Mission Control"),
     11000: ("NVIDIA DGX Dashboard (vendor)", "system"),
     8090: ("Poker App Store build (pokerapp.service)", "poker-appstore"),
+    8094: ("Casino trainer preview (casino-trainer-app.service)", "casino-trainer"),
     8443: ("tailscale serve HTTPS → poker App Store build", "poker-appstore"),
     8911: ("tailscale serve HTTPS → HBS dashboard (:8910)", "hbs"),
     9222: ("Spark browser: Chrome DevTools (loopback; read through bin/browser.py)", "Mission Control"),
