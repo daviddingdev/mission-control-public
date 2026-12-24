@@ -19,6 +19,9 @@ git repo there, and pushes to its own remote. It never adds a remote to a privat
 never reads a gitignored path, and never runs a command inside a project checkout.
 
     publish.py scan [repo]      run the leak scanner over the built content
+    publish.py scan-source [repo]   the same scanner over the SOURCE files in place (the allowlisted
+                                code, pseudonymised as build would, and the authored public/<repo>/
+                                text); read-only, nothing built; exit 1 on a hit, 2 on a bad argument
     publish.py build [repo]     render the templates into ~/public/<repo>/
     publish.py publish [repo]   build + scan + create/push the public GitHub repo
     publish.py refresh          the daily job: re-copy every allowlisted file from the
@@ -233,6 +236,55 @@ def scan(repo=None):
                 except Exception:
                     pass
     return hits
+
+
+def scan_source(repo=None, conf=None, home=None, mc=None):
+    """The leak scan over what WOULD be published, read where it lives: every allowlisted file
+    pseudonymised exactly as build() does, plus the authored text under maintenance/public/<repo>/.
+    Writes nothing. Repos held from publishing are skipped unless named. `where` is
+    "<project>/<path>" so the hit points at the file to fix, not at a copy.
+    2026-12-24 (memo maintenance_lead-work-leak-scan-at-commit): a comment in an allowlisted
+    file named a researched ticker, and nothing saw it until the next morning's refresh had to
+    pull the file from the public repo. This sees it the day it is written."""
+    conf, home, mc = conf or cfg(), home or HOME, mc or MC
+    hits = []
+    for name, spec in conf["projects"].items():
+        if repo and spec["repo"] != repo and name != repo:
+            continue
+        if not repo and not spec.get("publish"):
+            continue
+        pats = denylist(spec["repo"])
+        for entry in spec.get("include_code", []):
+            rel = entry if isinstance(entry, str) else entry["from"]
+            try:
+                text = pseudonymize(open(os.path.join(home, name, rel), errors="replace").read())[0]
+            except OSError:
+                continue                        # build() reports a missing allowlisted file
+            hits += scan_text(text, pats, f"{name}/{rel}")
+        src = os.path.join(mc, "public", spec["repo"])
+        for base, dirs, files in os.walk(src) if os.path.isdir(src) else []:
+            dirs[:] = [x for x in dirs if x != ".git"]
+            for fn in files:
+                fp = os.path.join(base, fn)
+                try:
+                    hits += scan_text(open(fp, errors="replace").read(), pats,
+                                      "maintenance/" + os.path.relpath(fp, mc))
+                except OSError:
+                    pass
+    return hits
+
+
+def _scan_source_argv(rest, conf=None):
+    """-> (repo or None, error). `scan-source [repo]`: one optional known repo, no flags."""
+    if len(rest) > 1:
+        return None, "takes at most one repo"
+    if rest and rest[0].startswith("-"):
+        return None, f"unknown argument {rest[0]!r}"
+    if rest:
+        known = {n for n in (conf or cfg())["projects"]} | {s["repo"] for s in (conf or cfg())["projects"].values()}
+        if rest[0] not in known:
+            return None, f"unknown repo {rest[0]!r}"
+    return (rest[0] if rest else None), ""
 
 
 # ---------------------------------------------------------------- pseudonyms
@@ -750,6 +802,36 @@ def selftest():
           [(x["why"].split()[0], x["match"], "PLANTED" in x["text"]) for x in h],
           [("credential", "<redacted>", False), ("absolute", "/home/user", False)])
 
+    # scan-source (2026-12-24): the allowlisted SOURCE is scanned in place, read-only. The plant is
+    # built at run time (a held ticker from the live denylist, else the home path), never a literal:
+    # this file is itself on the public allowlist.
+    _tick = next((rx.pattern.split("(", 1)[1].split("|")[0].rstrip(")\\b")
+                  for rx, why in denylist("mission-control-public") if why == "researched ticker"), None)
+    _plant = _tick or HOME
+    with tempfile.TemporaryDirectory() as t:
+        os.makedirs(os.path.join(t, "proj", "bin"))
+        os.makedirs(os.path.join(t, "mc", "public", "x-public"))
+        open(os.path.join(t, "proj", "bin", "a.py"), "w").write("x = 1\n# fine\n")
+        open(os.path.join(t, "mc", "public", "x-public", "README.md"), "w").write("# X\n")
+        _conf = {"projects": {"proj": {"repo": "x-public", "publish": True,
+                                       "include_code": [{"from": "bin/a.py", "to": "code/a.py"}]},
+                              "held": {"repo": "h-public", "publish": False, "include_code": ["bin/a.py"]}}}
+        check("scan-source: a clean tree has no hits", scan_source(None, _conf, t, os.path.join(t, "mc")), [])
+        open(os.path.join(t, "proj", "bin", "a.py"), "a").write(f"# see {_plant} here\n")
+        _h = scan_source(None, _conf, t, os.path.join(t, "mc"))
+        check("scan-source: a planted token is caught with the source file and line",
+              [(h["where"], h["line"]) for h in _h], [("proj/bin/a.py", 3)])
+        open(os.path.join(t, "mc", "public", "x-public", "README.md"), "a").write(f"{_plant}\n")
+        check("scan-source: authored public/<repo>/ text is scanned too",
+              sorted(h["where"] for h in scan_source("x-public", _conf, t, os.path.join(t, "mc"))),
+              ["maintenance/public/x-public/README.md", "proj/bin/a.py"])
+        check("scan-source: nothing was written beside the sources",
+              sorted(os.listdir(os.path.join(t, "proj", "bin"))), ["a.py"])
+    check("scan-source argv: one known repo or none; a flag, an unknown repo or two repos is an error",
+          [_scan_source_argv(a, _conf)[1] != "" for a in ([], ["x-public"], ["proj"], ["--dry"], ["nope"],
+                                                          ["x-public", "proj"])],
+          [False, False, False, True, True, True])
+
     # the argv contract (2026-10-03): the two commands that push take only their own arguments
     check("argv: publish [repo] [--dry|--dry-run] and refresh [--dry|--dry-run] parse",
           [_write_argv(c, a) for c, a in (("publish", []), ("publish", ["x-public", "--dry-run"]),
@@ -812,6 +894,16 @@ if __name__ == "__main__":
             print(f"publish.py {cmd}: {_err} — nothing published. usage: publish.py publish [repo] "
                   f"[--dry|--dry-run] | publish.py refresh [--dry|--dry-run]", file=sys.stderr)
             sys.exit(2)
+    if cmd == "scan-source":
+        _repo, _err = _scan_source_argv(sys.argv[2:])
+        if _err:
+            print(f"publish.py scan-source: {_err}. usage: publish.py scan-source [repo]", file=sys.stderr)
+            sys.exit(2)
+        h = scan_source(_repo)
+        for x in h:
+            print(f"{x['where']}:{x['line']}  [{x['why']}] {x['match']}\n   {x['text']}")
+        print(f"{len(h)} leak(s) in the source" if h else "source scan clean")
+        sys.exit(1 if h else 0)
     if cmd == "scan":
         h = scan(arg)
         for x in h:
