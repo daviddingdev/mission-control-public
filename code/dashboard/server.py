@@ -1089,6 +1089,7 @@ KNOWN_PORTS = {
     6080: ("Spark browser: web viewer (noVNC, loopback)", "Mission Control"),
     5999: ("Spark browser: VNC screen (loopback; the viewer's backend)", "Mission Control"),
     8912: ("tailscale serve HTTPS → Spark browser viewer (:6080)", "Mission Control"),
+    8913: ("tailscale serve HTTPS → casino trainer (:8094)", "casino-trainer"),
 }
 # Ports that listen only while someone works on them (v2.5, polish #15): declared, so a listening one is
 # never "undeclared", and listed as a service only while it listens — off is their normal state, not down.

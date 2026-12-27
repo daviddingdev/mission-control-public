@@ -708,6 +708,8 @@ chk 8001 ClientCoApp                # the clientco app, its front door since 10-
 chk 8090 PokerAppStore <host-ip>
 # :8094 is the casino trainer preview (casino-trainer-app.service, ~/casino-trainer, static only; 2026-12-18)
 chk 8094 CasinoTrainer <host-ip>
+# :8913 is its tailscale serve HTTPS front: a phone keeps an offline copy only from https (memo from casino-trainer, 2026-12-27)
+chkts 8913 CasinoTrainerHTTPS
 chkts 8443 PokerAppStoreHTTPS
 chk 8787 StocksDash
 chk 8900 MissionControl

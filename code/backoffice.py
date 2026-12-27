@@ -1274,6 +1274,12 @@ ARMED_CHECKS = (
               "`hook-guard-lead.py selftest`",
      "requires": ("bin/hook-guard-lead.py",),
      "titles": ("the project-lead guard is not armed — a lead's bright lines are not enforced",)},
+    {"id": "backups-guard", "control": "PreToolUse backups guard (no session writes, moves or deletes under ~/backups)",
+     "layer": "preventive", "standard": "—",
+     "check": "listed under hooks.PreToolUse for Bash and Edit|Write|MultiEdit|NotebookEdit · executable · "
+              "`hook-guard-backups.py selftest` · mode in state/guard_backups_mode (warn until the fence-change flips it)",
+     "requires": ("bin/hook-guard-backups.py",),
+     "titles": ("the backups guard is not armed — a session could overwrite or delete a backup",)},
     {"id": "project-leads", "control": "bin/lead.py: the one lead launcher, the 07:02Z pick, the 07:47Z deadline, push safety",
      "layer": "preventive", "standard": "§5",
      "check": "`lead.py selftest` · `lead.py status --json` answers (the lead-* rules read it)",
@@ -4336,6 +4342,13 @@ def audit(c=None):
                  "bin/hook-guard-lead.py: " + "; ".join(_gl) + " (~/.claude/settings.json). It keeps every "
                  "unattended project lead inside its own project: no force-push, nothing public, no edits "
                  "to the guardrail files, no deletions or crontab changes in the pilot.", project="maintenance")
+    _gk = _guard_gaps(_hs, "hook-guard-backups.py", ("Bash", "Edit", "Write", "MultiEdit", "NotebookEdit"))
+    if _gk:
+        _finding(f, "guardrail-inert", "high",
+                 "the backups guard is not armed — a session could overwrite or delete a backup",
+                 "bin/hook-guard-backups.py: " + "; ".join(_gk) + " (~/.claude/settings.json). It keeps every "
+                 "session from writing, moving or deleting under ~/backups (state/guard_backups_mode: warn "
+                 "or deny); rule backup-tamper is the backstop for a script's own writes.", project="maintenance")
 
     # 26. rollup-held (2026-10-02): the 23:00 Daily rollup is David's one Mission Control push of the
     #     day, and the 1/day maintenance cap held it on 11 of the 12 days 09-20..10-01 with nothing
