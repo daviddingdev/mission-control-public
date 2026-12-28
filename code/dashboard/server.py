@@ -1083,6 +1083,7 @@ KNOWN_PORTS = {
     11000: ("NVIDIA DGX Dashboard (vendor)", "system"),
     8090: ("Poker App Store build (pokerapp.service)", "poker-appstore"),
     8094: ("Casino trainer preview (casino-trainer-app.service)", "casino-trainer"),
+    8097: ("Sandhold preview (sandhold-app.service)", "sandhold"),
     8443: ("tailscale serve HTTPS → poker App Store build", "poker-appstore"),
     8911: ("tailscale serve HTTPS → HBS dashboard (:8910)", "hbs"),
     9222: ("Spark browser: Chrome DevTools (loopback; read through bin/browser.py)", "Mission Control"),
@@ -1090,6 +1091,7 @@ KNOWN_PORTS = {
     5999: ("Spark browser: VNC screen (loopback; the viewer's backend)", "Mission Control"),
     8912: ("tailscale serve HTTPS → Spark browser viewer (:6080)", "Mission Control"),
     8913: ("tailscale serve HTTPS → casino trainer (:8094)", "casino-trainer"),
+    8914: ("tailscale serve HTTPS → Sandhold (:8097)", "sandhold"),
 }
 # Ports that listen only while someone works on them (v2.5, polish #15): declared, so a listening one is
 # never "undeclared", and listed as a service only while it listens — off is their normal state, not down.

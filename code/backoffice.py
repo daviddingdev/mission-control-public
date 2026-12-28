@@ -2152,7 +2152,10 @@ def _upload_chat_owner(chat, projects=CLAUDE_PROJECTS, since_ts=None, home=HOME)
     if not best:
         return None
     rel = os.path.relpath(os.path.realpath(best[1]), os.path.realpath(home))
-    return None if rel in (".", "") or rel.startswith("..") else rel.split(os.sep)[0]
+    if rel in (".", "") or rel.startswith(".."):
+        return None
+    import homepath                         # ~/mobile-games/<project> goes by the project's own name
+    return homepath.top(best[1], home) or rel.split(os.sep)[0]
 
 
 def _upload_unfiled_findings(f, uploads=UPLOADS_DIR, homes=(), now_ts=None, age_h=24, keep_never=(),
@@ -4427,6 +4430,7 @@ def audit(c=None):
             _things.append({"what": "queue job", "name": f"{_qn!r} ({_qk})", "agent": _aid,
                             "project": ((_m.group(1) or _m.group(2)) if _m else None) if not _aid else None})
         _hm = os.path.expanduser("~")
+        import homepath                     # a unit in ~/mobile-games/<project> belongs to that project
         for _n, _u in sorted(_units.items()):
             if _u.get("UnitFileState") != "enabled":
                 continue
@@ -4435,7 +4439,7 @@ def audit(c=None):
             # its lead through the crew agent whose `cmd` claims its ExecStart, like a cron line does
             _ucl = _tc.claims(_u.get("ExecStart") or "")
             _things.append({"what": "service", "name": _n, "agent": _ucl[0] if len(_ucl) == 1 else None,
-                            "project": _rel.split(os.sep)[0] if _repo_linked(_u) else ""})
+                            "project": (homepath.top(_u.get("FragmentPath") or "/", _hm) or _rel.split(os.sep)[0]) if _repo_linked(_u) else ""})
         for _a in _ccfg["agents"]:
             _things.append({"what": "agent", "name": f"{_a.get('name')} ({_a['id']})", "agent": _a["id"]})
         for _did in sorted((load(os.path.join(STATE, "catalog.json"), {}) or {}).get("entries") or {}):

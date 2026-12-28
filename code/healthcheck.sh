@@ -710,6 +710,9 @@ chk 8090 PokerAppStore <host-ip>
 chk 8094 CasinoTrainer <host-ip>
 # :8913 is its tailscale serve HTTPS front: a phone keeps an offline copy only from https (memo from casino-trainer, 2026-12-27)
 chkts 8913 CasinoTrainerHTTPS
+# :8097 is the Sandhold preview (sandhold-app.service, ~/mobile-games/sandhold, static only; 2026-12-28), :8914 its HTTPS front
+chk 8097 Sandhold <host-ip>
+chkts 8914 SandholdHTTPS
 chkts 8443 PokerAppStoreHTTPS
 chk 8787 StocksDash
 chk 8900 MissionControl
