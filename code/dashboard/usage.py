@@ -319,7 +319,16 @@ def _ledger_kinds():
 def _proj_dir(name):
     """'-home-user-Stocks' -> 'Stocks'; a worktree folder -> its project; the home folder -> 'home'."""
     proj = name.replace("-home-user", "").strip("-") or "home"
-    return proj.split("--claude-worktrees")[0].strip("-") or "home"
+    proj = proj.split("--claude-worktrees")[0].strip("-") or "home"
+    # a project in a group folder (~/mobile-games/<project>, linked from ~/<project>, 2026-12-28) goes by its own name:
+    # Claude Code files its transcripts by the real path, so 'mobile-games-sandhold' is the project 'sandhold'
+    for link in glob.glob(f"{HOME}/*"):
+        if os.path.islink(link) and os.path.isdir(link):
+            t = os.path.realpath(link)
+            if os.path.dirname(os.path.dirname(t)) == os.path.realpath(HOME) \
+                    and proj == t[len(os.path.realpath(HOME)) + 1:].replace(os.sep, "-"):
+                return os.path.basename(link)
+    return proj
 
 
 def _usage(days_back):
@@ -577,6 +586,13 @@ def selftest():
     global HOME, CACHE
     saved = (HOME, CACHE, dict(_MEM), dict(_LEDGER))
     try:
+        HOME = os.path.join(d, "grp")
+        os.makedirs(os.path.join(HOME, "games", "puzzle"))
+        os.symlink(os.path.join(HOME, "games", "puzzle"), os.path.join(HOME, "puzzle"))
+        check("a project in a group folder goes by its own name", [_proj_dir(x) for x in (
+            "-home-user-games-puzzle", "-home-user-games-puzzle--claude-worktrees-a", "-home-user-puzzle",
+            "-home-user-games", "-home-user-Stocks", "-home-user")]
+            == ["puzzle", "puzzle", "puzzle", "games", "Stocks", "home"])
         real = os.path.join(d, "real")
         pdir = os.path.join(real, ".claude", "projects", "-home-user-Stocks")
         os.makedirs(os.path.join(pdir, "s1", "subagents", "workflows", "wf1"))
