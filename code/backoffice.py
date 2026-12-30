@@ -1076,6 +1076,24 @@ def _finding(out, kind, sev, title, detail, project="", fix="human", key=None):
                 "project": project, "fix": fix})
 
 
+def _low_priority_gaps(units):
+    """Rule low-priority-cpu (2026-12-30, memo sandhold_low-priority-units-take-half-the-box): an
+    ACTIVE user unit that asks to be background (Nice >= 10) but has neither CPUWeight=idle nor
+    CPUSchedulingPolicy=idle (5). With session autogroups on, nice counts only inside a group, so
+    such a unit takes an equal share against David's session (pt-charts: ~15 of 20 cores). Returns
+    [(name, nice)] sorted. `units` is {name: systemctl show dict}."""
+    out = []
+    for n, u in units.items():
+        try:
+            nice = int(u.get("Nice") or 0)
+        except ValueError:
+            continue
+        if (u.get("ActiveState") == "active" and nice >= 10
+                and (u.get("CPUWeight") or "") != "idle" and (u.get("CPUSchedulingPolicy") or "") != "5"):
+            out.append((n, nice))
+    return sorted(out)
+
+
 # The armed-check registry (2026-09-23): what rule 16 (`guardrail-inert`) proves, as data.
 # One row per control the box relies on, the check that proves it is live, and the exact
 # finding titles that check files when it is NOT ("{}" stands for an f-string field). A row
@@ -3731,13 +3749,21 @@ def audit(c=None):
     # nothing.
     _env = dict(os.environ, XDG_RUNTIME_DIR=os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
     _props = ["-p", "Id", "-p", "FragmentPath", "-p", "UnitFileState", "-p", "ActiveState",
-              "-p", "MemoryMax", "-p", "MemorySwapMax", "-p", "ExecStart"]
+              "-p", "MemoryMax", "-p", "MemorySwapMax", "-p", "ExecStart",
+              "-p", "Nice", "-p", "CPUWeight", "-p", "CPUSchedulingPolicy"]
     _units, _err = {}, ""
     try:
         _en = [ln.split()[0] for ln in subprocess.run(
             ["systemctl", "--user", "list-unit-files", "--type=service", "--state=enabled", "--no-legend"],
             capture_output=True, text=True, timeout=15, env=_env).stdout.splitlines() if ln.split()]
-        _out = subprocess.run(["systemctl", "--user", "show", *_props, *sorted(set(_en) | {"maintenance-dashboard.service"})],
+        # active units too (2026-12-30, rule low-priority-cpu): a unit started without being enabled
+        # still competes for the processor. The always-on check below still reads enabled units only.
+        _act = [ln.split()[0] for ln in subprocess.run(
+            ["systemctl", "--user", "list-units", "--type=service", "--state=active", "--no-legend", "--plain"],
+            capture_output=True, text=True, timeout=15, env=_env).stdout.splitlines()
+            if ln.split() and ln.split()[0].endswith(".service")]
+        _out = subprocess.run(["systemctl", "--user", "show", *_props,
+                               *sorted(set(_en) | set(_act) | {"maintenance-dashboard.service"})],
                               capture_output=True, text=True, timeout=15, env=_env).stdout
         for _blk in _out.split("\n\n"):
             _u = dict(ln.split("=", 1) for ln in _blk.splitlines() if "=" in ln)
@@ -3779,6 +3805,19 @@ def audit(c=None):
                  f"`systemctl --user link` — never copied, so an edit there plus daemon-reload is the fix. "
                  f"A deliberate rollback is muted with its reason (rule 7); another project's own rollback "
                  f"disables its unit, which stands this check down.")
+
+    for _n, _nice in _low_priority_gaps(_units):
+        _fp = _units[_n].get("FragmentPath") or ""
+        _src = os.path.relpath(os.path.realpath(_fp), _home) if _fp else "?"
+        _finding(f, "low-priority-cpu", "med",
+                 f"a background unit does not give way on the processor — {_n}",
+                 f"{_n} runs at Nice={_nice} but has no CPUWeight=idle: with session autogroups on "
+                 f"(/proc/sys/kernel/sched_autogroup_enabled), nice counts only inside its own group, so "
+                 f"it takes an equal share beside David's sessions (pt-charts at nice 19 held ~15 of 20 "
+                 f"cores, 2026-12-30). Add `CPUWeight=idle` to ~/{_src} (keep Nice and "
+                 f"IOSchedulingClass=idle), then `systemctl --user daemon-reload` and restart it through "
+                 f"its owner; live without a restart: `systemctl --user set-property --runtime {_n} "
+                 f"CPUWeight=idle`. PROJECT_STANDARDS §4.", key=_n)
 
     # SMB share hygiene (2026-09-25, memo from stocks): without vfs_fruit, every Finder copy onto
     # the user-home share left a `._<name>` AppleDouble sidecar beside the file, and every
