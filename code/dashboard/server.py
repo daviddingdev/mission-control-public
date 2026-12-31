@@ -2945,7 +2945,17 @@ def _transcript_for(sid):
     return max(hits, key=os.path.getmtime) if hits else None
 
 
+_TT_CHUNK = 8 << 20     # 2026-12-30: transcripts are read in 8 MB pieces, never whole (see below)
+
+
 def _transcript_totals(path):
+    """Token totals, model and first prompt of one transcript, advanced over what it gained
+    since the last look.
+
+    Read in _TT_CHUNK pieces (dashboard repair 2026-12-30): one live session's transcript had
+    reached 493 MB, and reading it whole plus splitting it into lines held ~1.5 GB at once. That
+    put the server past its unit's MemoryHigh=1G, and the kernel throttled it into a hang that
+    no request could get through. Memory now stays flat however long a session runs."""
     try:
         size = os.stat(path).st_size
     except OSError:
@@ -2958,14 +2968,31 @@ def _transcript_totals(path):
              "first_prompt": None, "lid": None}
     try:
         with open(path, "rb") as fh:
-            fh.seek(c["size"])
-            buf = fh.read()
+            while c["size"] < size:
+                fh.seek(c["size"])
+                buf = fh.read(min(_TT_CHUNK, size - c["size"]))
+                nl = buf.rfind(b"\n")
+                while nl < 0 and c["size"] + len(buf) < size:
+                    more = fh.read(min(_TT_CHUNK, size - c["size"] - len(buf)))
+                    if not more:
+                        break
+                    j = more.find(b"\n")        # one line longer than a piece: read to its end
+                    buf += more if j < 0 else more[:j + 1]
+                    nl = buf.rfind(b"\n")
+                if nl < 0:
+                    break                       # the last line is still being written
+                _tt_feed(c, buf[:nl].split(b"\n"))
+                c["size"] += nl + 1
+                del buf
     except OSError:
-        return c
-    nl = buf.rfind(b"\n")
-    if nl < 0:
-        return c
-    for line in buf[:nl].split(b"\n"):
+        pass
+    _SESS[path] = c
+    return c
+
+
+def _tt_feed(c, lines):
+    """Count the usage in whole transcript lines into `c` (one API message counted once)."""
+    for line in lines:
         if c["first_prompt"] is None and b'"type":"user"' in line:
             try:
                 j = json.loads(line)
@@ -3003,9 +3030,6 @@ def _transcript_totals(path):
         c["msgs"] += 1
         c["model"] = m.get("model") or c["model"]
         c["last_ts"] = j.get("timestamp") or c["last_ts"]
-    c["size"] += nl + 1
-    _SESS[path] = c
-    return c
 
 
 def _proc_started(pid):
