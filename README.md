@@ -303,4 +303,4 @@ dashboard is a single-file HTTP server plus plain HTML pages, mobile-first becau
 mostly read from a phone. Roughly 100,000 lines, almost all of it the janitor's rules and
 their self-tests.
 
-_Last updated December 2026._
+_Last updated January 2027._

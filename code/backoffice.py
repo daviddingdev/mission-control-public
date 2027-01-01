@@ -3726,6 +3726,17 @@ def audit(c=None):
             _dg_last = float(json.load(fh).get("_last_run") or 0)
     except Exception:
         _dg_last = 0
+    # A dashboard near its memory cap (work dash-memory-headroom 2/2, after the 12-30 :8900 hang at MemoryHigh):
+    # dashguard records each look's cgroup memory; two hot looks in a row or any high event is a med finding.
+    try:
+        sys.path.insert(0, os.path.join(MC, "bin"))
+        import dashguard as _dgm
+        with open(os.path.join(STATE, "dashguard.json")) as fh:
+            for _n, _t, _d in _dgm.mem_findings(json.load(fh)):
+                _finding(f, "dashboard-memory", "med", _t, _d)
+    except Exception as e:
+        _finding(f, "guardrail-inert", "low", "the dashboard memory rule could not read dashguard's state",
+                 f"{type(e).__name__}: {e}. bin/dashguard.py mem_findings over state/dashguard.json.")
     if time.time() - _dg_last > 3600:
         _dg_why = ("state/dashguard.json is missing or has no look" if not _dg_last else
                    f"its last look was {int((time.time() - _dg_last) // 60)} min ago")
