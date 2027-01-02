@@ -8,7 +8,8 @@ Control is the layer that makes that legible and keeps it honest — a dashboard
 shared services the projects bind to, and a daily janitor that audits the box against its
 own documentation and repairs what has drifted.
 
-_Public overview of a private project. Architecture and selected components only._
+_The architecture of a private system: how it is built and why. No code, no data and nothing about
+what runs on it._
 
 ## The problem it solves
 
@@ -17,26 +18,22 @@ live, so it never rots. The written layer rots constantly: the project roster, t
 registry, the ports table, "what's next" on each card. In practice it was maintained by
 whoever remembered, and audited monthly. Drift had a 30-day half-life.
 
-The measured state of the box on the day this was built: a project with 32 commits that
-week had no entry in the dashboard at all, two nightly jobs were absent from the registry
-that is supposed to document every job, and the roster's status text was four days stale.
-None of that was a bug in any project. It was a written layer with no owner.
+The failures are ordinary ones: a busy project missing from the dashboard, a nightly job absent
+from the registry that is supposed to document every job, status text that is days out of date.
+None of that is a bug in any project. It is a written layer with no owner.
 
 ```mermaid
 flowchart TB
   subgraph Projects["Projects on the box"]
-    P1["investing engine"]:::proj
-    P2["poker study system"]:::proj
-    P3["client ERP twin"]:::proj
-    P4["mobile app"]:::proj
-    P5["outside-data desk"]:::proj
-    P6["thesis engine"]:::proj
-    P7["case-study pipeline"]:::proj
+    P1["a project with<br/>a live dashboard"]:::proj
+    P2["a project with<br/>nightly batches"]:::proj
+    P3["a data pipeline"]:::proj
+    P4["an app in<br/>development"]:::proj
   end
 
   subgraph MC["Mission Control — the back office"]
     direction TB
-    V["Dashboard :8900<br/>the 30,000 ft view"]:::view
+    V["Dashboard<br/>the 30,000 ft view"]:::view
     subgraph S["Shared services"]
       direction LR
       Q["one Claude session at a time"]:::svc
@@ -99,24 +96,23 @@ GPU label to exactly one lead and files a finding for anything that reaches none
   judgment the packet cannot make. All of them share one queued session slot and one
   weekly usage limit, so the queue, not the clock, decides who goes next.
 - **They decide almost everything.** Only three kinds of question reach the owner: money,
-  something only he can do (a sign-in, his presence), and a major change to how the box is
-  built. Everything else a lead decides and records with the exact way to undo it. Each
+  something only a person can do (a sign-in, being there), and a major change to how the box
+  is built. Everything else a lead decides and records with the exact way to undo it. Each
   lead also plans its own week as a handful of work items, built in small slices.
 - **Two leads also look across the box.** One keeps the data plane (what every project
   reads, from where, and what it lacks); the other keeps the control plane: memos picked
   up, the GPU divided by priority and kept busy, the docs true. Each writes every other
   lead a short daily brief in code, and reviews the box once a week.
-- **The owner reads one page.** Instead of phone pushes, a status document rebuilt every
-  hour in code (box health, failed jobs, sign-ins about to expire, what waits on him) is
-  what his phone assistant reads. Pushes are kept for a box that is down.
-- **How he works is written down.** Repeatable habits (how a file should look, how his
-  writing should sound, how a screen should work on a phone) live as skills with one owner
-  each, re-checked weekly against what he actually said in recent sessions.
+- **The owner reads one page.** A status document is rebuilt every hour in code: box health,
+  failed jobs, sign-ins about to expire, what is waiting for a decision. Phone pushes are kept
+  for a box that is down.
+- **Working habits are written down.** Repeatable work lives as skills with one owner each,
+  re-checked weekly so they stay true.
 
 ## The GPU scheduler
 
 The local model server serialises requests, but behind a FIFO queue — which is the wrong
-order when a five-hour batch job, an hourly health sweep, and a market-hours pipeline all
+order when a five-hour batch job, an hourly health sweep, and a time-sensitive pipeline all
 share one card. Whoever's request arrived first won, and nothing could express "this one
 matters more."
 
@@ -180,9 +176,6 @@ $ gpu.py selftest
   11/11 passed
 ```
 
-The implementation is in [`code/gpu.py`](code/gpu.py); the role registry it resolves
-against is [`code/models.py`](code/models.py).
-
 ## The daily janitor
 
 ```
@@ -242,58 +235,37 @@ Design rules the whole thing obeys:
 3. **Fix what we own, file what we don't.**
 4. **Fail open, everywhere.** Nothing here may be able to stop the work it supervises.
 
-## The code
+## Keeping this page honest
 
-Nine of the platform's components are in [`code/`](code/) — the scheduler, the model
-registry, the janitor, the backup service and four of the local-model jobs. See
-[`code/README.md`](code/README.md) for what each one demonstrates.
-
-## Keeping the public mirrors honest
-
-These public repos are themselves maintained by the platform, because a repo that
-describes last month's system is worse for its purpose than no repo:
+This page is published by the platform it describes, and a private system makes that the
+dangerous part. So the public side is written by hand and never copied from the private side:
 
 ```mermaid
-flowchart TB
-  P[("private repos<br/><small>changing daily</small>")]:::priv
-  A["allowlist<br/><small>config: which files may go</small>"]:::cfg
-  C["copy verbatim<br/><small>never transformed on the way out</small>"]:::c
-  SC{"leak scan<br/><small>built from the box's live secrets</small>"}:::gate
-  PUB["push to the public repo"]:::ok
-  Q["<b>quarantine</b><br/><small>pull the file, raise a finding</small>"]:::bad
-  CAND["candidates report<br/><small>files that would pass, not yet included</small>"]:::prop
-  H["a human decides"]:::human
-  PR["authored prose<br/><small>README · method docs</small>"]:::prose
-  ST["staleness flag<br/><small>project has moved ahead of its overview</small>"]:::prop
+flowchart LR
+  W["authored overview<br/><small>written by hand</small>"]:::prose
+  L{"architecture only?<br/><small>any other file is refused</small>"}:::gate
+  SC{"leak scan<br/><small>live secrets, names, projects</small>"}:::gate
+  PUB["public repo"]:::ok
+  Q["<b>refused</b><br/><small>nothing goes out,<br/>a finding is raised</small>"]:::bad
 
-  P --> A --> C --> SC
+  W --> L
+  L -->|"yes"| SC
+  L -->|"no"| Q
   SC -->|"clean"| PUB
   SC -->|"hit"| Q
-  P --> CAND --> H --> A
-  PR --> SC
-  P -.-> ST -.-> H
 
-  classDef priv fill:#2e2e2c,stroke:#8a897f,color:#c3c2b7
-  classDef cfg fill:#123f46,stroke:#2ba8b8,color:#dff5f8
-  classDef c fill:#1f3a5c,stroke:#3987e5,color:#e8f0fb
-  classDef gate fill:#5c4a1f,stroke:#fab219,color:#fdf3d9
+  classDef prose fill:#5c4a1f,stroke:#fab219,color:#fdf3d9
+  classDef gate fill:#123f46,stroke:#2ba8b8,color:#dff5f8
   classDef ok fill:#1f4a1f,stroke:#0ca30c,color:#e3f7e3
   classDef bad fill:#5c1f1f,stroke:#e53987,color:#fbe8f0
-  classDef prop fill:#3b2a5c,stroke:#9d7be8,color:#f0eafd
-  classDef human fill:#5c4a1f,stroke:#fab219,color:#fdf3d9
 ```
 
-Three different things get three different treatments, which is the whole design:
-
-| | How it stays current | Why |
-|---|---|---|
-| **Code** | re-copied verbatim and republished daily, automatically | it is mechanical, and the scanner is a real gate |
-| **A file that starts leaking** | **quarantined** — pulled from the public repo, never published, raises a high-severity finding | private content can arrive in an already-published file long after anyone thought about publishing it. The daily scan is the tripwire, not the initial review |
-| **New publishable code** | *proposed*, never auto-added | passing the scanner means a file carries no known secret. It does not mean the file is worth showing, and that is not a robot's call |
-| **Prose** | never auto-written; flagged as stale once the overview is a month old and the project has moved on | an authored description is the thing that cannot leak what it never contained |
-
-Verified the way everything else here is: a real secret was planted in a published file
-and the pipeline pulled it rather than pushing it.
+- **A description cannot leak what it never contained.** Copied code can: a comment or a test
+  fixture written months later carries private detail into a file that was safe when it was
+  approved.
+- **The scan is built from the live system at run time**, so a new secret or a new project name
+  is blocked the day it exists, without anyone updating a list.
+- **It refuses the whole page, not the one line**, and the audit repeats the scan every day.
 
 ## Stack
 
